@@ -427,6 +427,19 @@ const DASHBOARD_STYLE = {
 // =========================================================================
 // 🎯 [교정 완결] AI 전송 필터 우회형 크로마틱 마스터 정수 배열 데이터베이스 주입
 // =========================================================================
+// =========================================================================
+// 🎯 [신규 추가] 16홀 크로마틱 하모니카 전용 마스터 음배열 (업로드 이미지 기준)
+// =========================================================================
+const CHROMATIC_16_HOLES = ["1*", "2*", "3*", "4*", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"];
+
+const CHROMATIC_16_LAYOUT = {
+  blow: [-12, -8, -5, 0, 0, 4, 7, 12, 12, 16, 19, 24, 24, 28, 31, 36],
+  draw: [-10, -7, -3, -1, 2, 5, 9, 11, 14, 17, 21, 23, 26, 29, 33, 35],
+  sliderBlow: [-11, -7, -4, 1, 1, 5, 8, 13, 13, 17, 20, 25, 25, 29, 32, 37],
+  sliderDraw: [-9, -6, -2, 0, 3, 6, 10, 12, 15, 18, 22, 24, 27, 30, 34, 38]
+};
+
+
 const CHROMATIC_LAYOUT = {
   // 2행 Blow: C4 E4 G4 C5 | C5 E5 G5 C6 | C6 E6 G6 C7
   blow: JSON.parse('[0, 4, 7, 12, 12, 16, 19, 24, 24, 28, 31, 36]'),
@@ -701,6 +714,7 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
   // -----------------------------------------------------------------------
   const [cCurrentKey, setCCurrentKey] = useState('C');
   const [cIsLowKey, setCIsLowKey] = useState(false); 
+  const [cHoleCount, setCHoleCount] = useState(12); // 👈 [신규 추가] 12홀 / 16홀 선택 상태 (기본값: 12)
   const [cSelectedTuning, setCSelectedTuning] = useState('Standard');
   const [cScaleRootKey, setCScaleRootKey] = useState('C');
   const [cSelectedScale, setCSelectedScale] = useState('Major / Ionian');
@@ -1201,16 +1215,17 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
         {/* ----------------------------------------------------------------------- */}
         <div style={{ 
           width: '100%', 
-          maxWidth: (!isChrom && !isTremolo) ? '1000px' : (isTremolo ? '100%' : '1200px'),
+          maxWidth: (!isChrom && !isTremolo) ? '1000px' : ((isTremolo || (isChrom && cHoleCount === 16)) ? '100%' : '1200px'),
           margin: '0 auto 1.5vh auto', 
           display: 'grid',
-          gridTemplateColumns: isTremolo ? 'repeat(24, minmax(0, 1fr))' : (isChrom ? 'repeat(12, minmax(0, 1fr))' : 'repeat(10, minmax(0, 1fr))'),
+          gridTemplateColumns: isTremolo ? 'repeat(24, minmax(0, 1fr))' : (isChrom ? `repeat(${cHoleCount}, minmax(0, 1fr))` : 'repeat(10, minmax(0, 1fr))'),
           gap: '1vmin',                     
           alignItems: 'center',
           boxSizing: 'border-box', 
           flexShrink: 1,                    
           fontSize: 'calc(10px + 0.4vmin)'  
         }}>
+
           
           {/* [1번홀 부근 상공 영역]: Harp Key 및 5도권, 포탈 홈 복귀 버튼 통합 매립 */}
           <div style={{ 
@@ -1277,7 +1292,7 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
           </div>
 
           {/* 중간 공백 필터 */}
-          {Array.from({ length: isTremolo ? 16 : (isChrom ? 7 : 5) }).map((_, bIdx) => <div key={bIdx} />)}
+          {Array.from({ length: isTremolo ? 16 : (isChrom ? (cHoleCount === 16 ? 11 : 7) : 5) }).map((_, bIdx) => <div key={bIdx} />)}
 
           {/* 🔴 [끝에서 2번째 홀 위치 도킹] 마이크 활성화 버튼 */}
           <div style={{ width: '100%', display: 'flex', justifyContent: 'center', gridColumn: isTremolo ? 'span 1' : 'auto' }}>
@@ -1437,11 +1452,13 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
               </div>
             </div>
 
-            {/* 크로마틱 물리 자판 격자 패널 구역 */}
-            <div style={{ ...BOX_STYLE.gridContainer, marginTop: '0px', ...GLOBAL_NO_SELECT_STYLE }}>
-              {Array.from({ length: 12 }).map((_, i) => {
-                const h = i + 1;
-                const targetLayout = CHROMATIC_TUNINGS[selectedTuning] || CHROMATIC_LAYOUT;
+                        {/* 크로마틱 물리 자판 격자 패널 구역 */}
+            <div style={{ ...BOX_STYLE.gridContainer, gap: cHoleCount === 16 ? '6px' : '10px', marginTop: '0px', ...GLOBAL_NO_SELECT_STYLE }}>
+              {Array.from({ length: cHoleCount }).map((_, i) => {
+                const h = cHoleCount === 16 ? CHROMATIC_16_HOLES[i] : (i + 1);
+                const targetLayout = cHoleCount === 16 
+                  ? CHROMATIC_16_LAYOUT 
+                  : (CHROMATIC_TUNINGS[selectedTuning] || CHROMATIC_LAYOUT);
                 
                 const sliderBlowOffsets = targetLayout.sliderBlow;
                 const standardBlowOffsets = targetLayout.blow;
@@ -1449,31 +1466,30 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
                 const sliderDrawOffsets = targetLayout.sliderDraw;
 
                 return (
-                  <div key={i} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', position: 'relative', width: '6.2vw', maxWidth: '80px', ...GLOBAL_NO_SELECT_STYLE }}>
+                  <div key={i} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', position: 'relative', flex: '1 1 0%', minWidth: '0px', maxWidth: '80px', ...GLOBAL_NO_SELECT_STYLE }}>
                     
                     {/* 행 1: [Slider In Blow Zone] */}
-                    <div style={{ width: '100%', height: '4.2vw', maxHeight: '80px', flexShrink: 0, marginBottom: '12px', ...GLOBAL_NO_SELECT_STYLE }}>
-                      {/* 💡 [완치 완결]: 크로마틱 각 상자에도 displayLabelType을 연동 주입하여 도수 통신망을 복원합니다. */}
+                    <div style={{ width: '100%', height: '4.2vw', minHeight: '36px', maxHeight: '80px', flexShrink: 0, marginBottom: '12px', ...GLOBAL_NO_SELECT_STYLE }}>
                       <NoteBox semi={sliderBlowOffsets[i]} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} isSliderZone={true} displayLabelType={displayLabelType}/>
                     </div>
 
                     {/* 행 2: [Standard Blow Zone] */}
-                    <div style={{ width: '100%', height: '4.2vw', maxHeight: '80px', flexShrink: 0, marginBottom: '16px', ...GLOBAL_NO_SELECT_STYLE }}>
+                    <div style={{ width: '100%', height: '4.2vw', minHeight: '36px', maxHeight: '80px', flexShrink: 0, marginBottom: '16px', ...GLOBAL_NO_SELECT_STYLE }}>
                       <NoteBox semi={standardBlowOffsets[i]} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} displayLabelType={displayLabelType}/>
                     </div>
                     
                     {/* 행 3: [중앙 가이드 홀 번호 행] */}
-                    <div style={{ ...BOX_STYLE.holeNumber, width: '100%', height: '48px', margin: '0 0 8px 0', fontSize: '20px', color: '#94a3b8', ...GLOBAL_NO_SELECT_STYLE }}>
+                    <div style={{ ...BOX_STYLE.holeNumber, width: '100%', height: '48px', margin: '0 0 8px 0', fontSize: cHoleCount === 16 ? '17px' : '20px', color: '#94a3b8', ...GLOBAL_NO_SELECT_STYLE }}>
                       {h}
                     </div>
 
                     {/* 행 4: [Standard Draw Zone] */}
-                    <div style={{ width: '100%', height: '4.2vw', maxHeight: '80px', flexShrink: 0, marginBottom: '12px', ...GLOBAL_NO_SELECT_STYLE }}>
+                    <div style={{ width: '100%', height: '4.2vw', minHeight: '36px', maxHeight: '80px', flexShrink: 0, marginBottom: '12px', ...GLOBAL_NO_SELECT_STYLE }}>
                       <NoteBox semi={standardDrawOffsets[i]} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} displayLabelType={displayLabelType}/>
                     </div>
 
                     {/* 행 5: [Slider In Draw Zone] */}
-                    <div style={{ width: '100%', height: '4.2vw', maxHeight: '80px', flexShrink: 0, marginBottom: '10px', ...GLOBAL_NO_SELECT_STYLE }}>
+                    <div style={{ width: '100%', height: '4.2vw', minHeight: '36px', maxHeight: '80px', flexShrink: 0, marginBottom: '10px', ...GLOBAL_NO_SELECT_STYLE }}>
                       <NoteBox semi={sliderDrawOffsets[i]} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} isSliderZone={true} displayLabelType={displayLabelType}/>
                     </div>
 
@@ -1726,9 +1742,31 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
                 🔧 {isTremolo ? 'Tremolo' : (isChrom ? 'Chromatic' : 'Diatonic')} Settings Menu
               </h2>
 
+{/* 🎯 [신규 추가] 크로마틱 전용 12홀 / 16홀 선택 옵션 메뉴 */}
+              {isChrom && (
+                <div style={{ marginBottom: '20px' }}>
+                  <span style={{ fontSize: '16px', color: '#94a3b8', fontWeight: 'bold', display: 'block', marginBottom: '8px' }}>
+                    Chromatic Hole Type (크로마틱 홀 수 선택)
+                  </span>
+                  <select
+                    value={cHoleCount}
+                    onChange={(e) => setCHoleCount(parseInt(e.target.value, 10))}
+                    style={{ width: '100%', background: '#1e293b', color: '#10b981', border: '1px solid #374151', borderRadius: '12px', padding: '12px', fontSize: '16px', fontWeight: '700', outline: 'none' }}
+                  >
+                    <option value={12}>12 Holes (48 Chromatic - 기본 12홀)</option>
+                    <option value={16}>16 Holes (64 Chromatic - 확장 16홀)</option>
+                  </select>
+                </div>
+              )}
+
               <div style={{ marginBottom: '20px' }}>
                 <span style={{ fontSize: '16px', color: '#94a3b8', fontWeight: 'bold', display: 'block', marginBottom: '8px' }}>Harp Tuning 하프 튜닝</span>
-                <select value={selectedTuning} onChange={(e) => setSelectedTuning(e.target.value)} style={{ width: '100%', background: '#1e293b', color: isTremolo ? '#c084fc' : '#2980e3', border: '1px solid #374151', borderRadius: '12px', padding: '12px', fontSize: '16px', fontWeight: '700', outline: 'none' }}>
+                <select 
+                  value={isChrom && cHoleCount === 16 ? 'Standard16' : selectedTuning} 
+                  onChange={(e) => setSelectedTuning(e.target.value)} 
+                  disabled={isChrom && cHoleCount === 16}
+                  style={{ width: '100%', background: '#1e293b', color: isTremolo ? '#c084fc' : '#2980e3', border: '1px solid #374151', borderRadius: '12px', padding: '12px', fontSize: '16px', fontWeight: '700', outline: 'none', opacity: (isChrom && cHoleCount === 16) ? 0.7 : 1 }}
+                >
                   {isTremolo ? (
                     [
                       { val: 'HideAll', label: 'Major Key 메이저(장조)키만 보기' },
@@ -1737,7 +1775,11 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
                     ].map(opt => <option key={opt.val} value={opt.val}>{opt.label}</option>)
                   ) : (
                     isChrom ? (
-                      ['Standard', 'Bebop', 'C6', 'C6 Bebop', 'Diminished', 'Augmented', 'Whole Tone', 'Orchestra'].map(t => <option key={t} value={t}>{t} Tuning</option>)
+                      cHoleCount === 16 ? (
+                        <option value="Standard16">16-Hole Standard Tuning (1*~4*, 1~12)</option>
+                      ) : (
+                        ['Standard', 'Bebop', 'C6', 'C6 Bebop', 'Diminished', 'Augmented', 'Whole Tone', 'Orchestra'].map(t => <option key={t} value={t}>{t} Tuning</option>)
+                      )
                     ) : (
                       ['Richter', 'Country', 'Melody Maker', 'Natural Minor', 'Harmonic', 'Diminished', 'PowerBender','Paddy Richter'].map(t => <option key={t} value={t}>{t} Tuning</option>)
                     )
