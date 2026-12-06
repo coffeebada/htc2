@@ -1,13 +1,13 @@
 {
   "files": {
     "main.css": "/htc2/static/css/main.530cfb33.css",
-    "main.js": "/htc2/static/js/main.f9993bd4.js",
+    "main.js": "/htc2/static/js/main.35f663a3.js",
     "index.html": "/htc2/index.html",
     "main.530cfb33.css.map": "/htc2/static/css/main.530cfb33.css.map",
-    "main.f9993bd4.js.map": "/htc2/static/js/main.f9993bd4.js.map"
+    "main.35f663a3.js.map": "/htc2/static/js/main.35f663a3.js.map"
   },
   "entrypoints": [
     "static/css/main.530cfb33.css",
-    "static/js/main.f9993bd4.js"
+    "static/js/main.35f663a3.js"
   ]
 }
