@@ -154,33 +154,114 @@ function HarmonicaTriangleArrow({ isOddHole }) {
   );
 }
 
-function calculateAbsoluteOctaveDots(noteName) {
+// 🎯 [이동 옥타브 완치]: 선택한 스케일 루트 키(BASE_OCTAVE = 5 기준)를 1도로 삼아 1도~7도 단위로 옥타브 점 계산
+function calculateAbsoluteOctaveDots(noteName, targetRootKey = 'C') {
   if (!noteName) return { position: 'none', count: 0 };
 
-  const match = noteName.match(/\d+/);
+  // 1. 음이름과 옥타브 숫자 분리 (예: "C#6" -> notePart: "C#", octaveNum: 6)
+  const match = noteName.match(/^([A-G][#b]?)(-?\d+)$/);
   if (!match) return { position: 'none', count: 0 };
-  const octave = parseInt(match, 10);
 
-  // 🎯 [연주자님 지침 완벽 수렴]: 9~14, 16번 홀에 속하는 C4 ~ B4 대역을 무조건 0점(기준점)으로 셋팅!
-  // 이렇게 하면 4옥타브 음정 상자에는 점이 완벽히 한 개도 나타나지 않고 소각됩니다.
+  const notePart = match[1];
+  const octaveNum = parseInt(match[2], 10);
+
+  const semiMap = {
+    "C": 0, "C#": 1, "Db": 1, "D": 2, "D#": 3, "Eb": 3,
+    "E": 4, "F": 5, "F#": 6, "Gb": 6, "G": 7, "G#": 8,
+    "Ab": 8, "A": 9, "A#": 10, "Bb": 10, "B": 11
+  };
+
+  const noteSemi = semiMap[notePart] ?? 0;
+  const absoluteMidi = (octaveNum + 1) * 12 + noteSemi;
+
+  // 2. 기존 BASE_OCTAVE = 5 규칙에 맞춰 선택된 스케일 루트의 5옥타브를 1도 기준선으로 설정
   const BASE_OCTAVE = 5;
-  const difference = octave - BASE_OCTAVE;
+  const pureRoot = (targetRootKey || 'C').replace('L', '').replace('High ', '').trim();
+  const rootSemi = semiMap[pureRoot] ?? 0;
+  const baseRootMidi = (BASE_OCTAVE + 1) * 12 + rootSemi;
 
-  // 🅰️ 기준 음역대(4)보다 낮은 대역 -> 음이름 아래쪽에 흰색 점 표시
-  if (difference < 0) {
-    const absDiff = Math.abs(difference);
-    if (absDiff === 1) return { position: 'bottom', count: 1 }; // 한 옥타브 낮음 (예: C3) -> 아래 점 1개
-    if (absDiff >= 2) return { position: 'bottom', count: 2 };  // 두 옥타브 이하 낮음 (예: B2) -> 아래 점 2개
-  }
-  // 🅱️ 기준 음역대(4)보다 높은 대역 -> 음이름 위쪽에 흰색 점 표시
-  else if (difference > 0) {
-    if (difference === 1) return { position: 'top', count: 1 }; // 한 옥타브 높음 (예: C5) -> 위 점 1개
-    if (difference >= 2) return { position: 'top', count: 2 };  // 두 옥타브 이상 높음 (예: B6) -> 위 점 2개
-  }
+  // 3. 기준 루트(1도)로부터의 옥타브 차이 계산 (1도 ~ 7도는 0으로 점 없음)
+  const octaveDiff = Math.floor((absoluteMidi - baseRootMidi) / 12);
 
-  // 💡 4옥타브(C4 ~ B4) 대역은 기준 음역대이므로 지시하신 대로 점을 철저히 배제하고 리턴합니다.
-  return { position: 'none', count: 0 };
+  if (octaveDiff === 0) {
+    return { position: 'none', count: 0 };
+  } else if (octaveDiff > 0) {
+    return { position: 'top', count: Math.min(octaveDiff, 2) };
+  } else {
+    return { position: 'bottom', count: Math.min(Math.abs(octaveDiff), 2) };
+  }
 }
+// 🎯 [지속음 끊김 방지 + 노이즈 게이트 + C→G 배음 점프 차단 통합 엔진]
+let isTunerSustaining = false;
+
+const detectFundamentalPitchYIN = (buffer, sampleRate, sensitivityReduction = 0) => {
+  let sumSquares = 0;
+  for (let i = 0; i < buffer.length; i++) {
+    sumSquares += buffer[i] * buffer[i];
+  }
+  const rms = Math.sqrt(sumSquares / buffer.length);
+
+  // 🎯 적정 거리(30~50cm) 연주음도 포착하도록 시작 문턱값을 0.0045로 최적화
+  // - 기본(0%): 0.0045 (일반 연주 거리에서 편안하게 반응, 조용한 방 소음은 차단)
+  // - -40% 설정 시: 0.0205 (주변 소음이 있는 환경에서 차단 강도 상향)
+  const startThreshold = 0.0045 + (Number(sensitivityReduction) || 0) * 0.0004;
+  const sustainThreshold = startThreshold * 0.45;
+  const activeThreshold = isTunerSustaining ? sustainThreshold : startThreshold;
+
+  if (rms < activeThreshold) {
+    isTunerSustaining = false;
+    return null;
+  }
+  const minPeriod = Math.floor(sampleRate / 4200);
+  const maxPeriod = Math.min(Math.floor(buffer.length / 2), Math.floor(sampleRate / 120));
+  const yinBuffer = new Float32Array(maxPeriod);
+
+  for (let tau = 0; tau < maxPeriod; tau++) {
+    let sum = 0;
+    for (let i = 0; i < maxPeriod; i++) {
+      const delta = buffer[i] - buffer[i + tau];
+      sum += delta * delta;
+    }
+    yinBuffer[tau] = sum;
+  }
+
+  yinBuffer[0] = 1;
+  let runningSum = 0;
+  for (let tau = 1; tau < maxPeriod; tau++) {
+    runningSum += yinBuffer[tau];
+    yinBuffer[tau] *= tau / (runningSum || 1);
+  }
+
+  // 지속음일 때는 주기 파형 임계값을 조금 더 넓게(0.22) 허용하여 끝까지 추적
+  const yinThreshold = isTunerSustaining ? 0.22 : 0.16;
+  let tauEstimate = -1;
+  for (let tau = minPeriod; tau < maxPeriod; tau++) {
+    if (yinBuffer[tau] < yinThreshold) {
+      while (tau + 1 < maxPeriod && yinBuffer[tau + 1] < yinBuffer[tau]) {
+        tau++;
+      }
+      tauEstimate = tau;
+      break;
+    }
+  }
+
+  if (tauEstimate === -1) {
+    isTunerSustaining = false;
+    return null;
+  }
+
+  let betterTau = tauEstimate;
+  if (tauEstimate > 0 && tauEstimate < maxPeriod - 1) {
+    const s0 = yinBuffer[tauEstimate - 1];
+    const s1 = yinBuffer[tauEstimate];
+    const s2 = yinBuffer[tauEstimate + 1];
+    const denom = 2 * (2 * s1 - s2 - s0);
+    if (denom !== 0) betterTau += (s2 - s0) / denom;
+  }
+
+  isTunerSustaining = true;
+  return sampleRate / betterTau;
+};
 
 // =========================================================================
 // 🎯 [교정] 4대 대메뉴 통합 분기형 마스터 라우터 허브 (Tremolo 전격 추가)
@@ -381,9 +462,81 @@ const TUNING_LAYOUTS = {
     }
   };
 
+// 🎯 [3대 기종 통합 홀 레이어 튜너 오버레이 생성기]
+// 🎯 [완치 패치]: 부모 행(1~N번 홀 전체 컨테이너)의 좌우 끝(left: 0, right: 0)을 1px 오차 없이 채우는 레이어 튜너
+const renderHoleLayerTuner = ({ showTunerPanel, tunerDisplayMode, activeNote, centsOff, tolerance, baseFreq = 440, borderRadius = '14px' }) => {
+  if (!showTunerPanel || tunerDisplayMode !== 'layer' || !activeNote) return null;
+
+  const activeTol = Math.max(1, Math.min(50, Number(tolerance) || 5));
+  const curCents = Math.max(-50, Math.min(50, Number(centsOff) || 0));
+
+  let freqText = '';
+  const match = String(activeNote).match(/^([A-G][#b]?)(-?\d+)$/);
+  if (match) {
+    const semiMap = { "C": 0, "C#": 1, "Db": 1, "D": 2, "D#": 3, "Eb": 3, "E": 4, "F": 5, "F#": 6, "Gb": 6, "G": 7, "G#": 8, "Ab": 8, "A": 9, "A#": 10, "Bb": 10, "B": 11 };
+    const midi = (parseInt(match[2], 10) + 1) * 12 + (semiMap[match[1]] ?? 0);
+    const calcHz = baseFreq * Math.pow(2, ((midi - 69) + (curCents / 100)) / 12);
+    freqText = `${activeNote} : ${Math.round(calcHz)}Hz`;
+  }
+
+  let barBg = 'rgba(22, 163, 74, 0.75)';
+  let barBorder = '1px solid rgba(74, 222, 128, 0.65)';
+  if (curCents < -activeTol) {
+    barBg = 'rgba(220, 38, 38, 0.75)';
+    barBorder = '1px solid rgba(248, 113, 113, 0.65)';
+  } else if (curCents > activeTol) {
+    barBg = 'rgba(234, 179, 8, 0.75)';
+    barBorder = '1px solid rgba(250, 204, 21, 0.65)';
+  }
+
+  const needlePercent = Math.max(1, Math.min(99, 50 + curCents));
+
+  return (
+    <div style={{
+      position: 'absolute',
+      top: 0,
+      left: 0,
+      right: 0,
+      bottom: 0,
+      backgroundColor: barBg,
+      border: barBorder,
+      borderRadius,
+      backdropFilter: 'blur(2px)',
+      pointerEvents: 'none',
+      zIndex: 30,
+      display: 'flex',
+      alignItems: 'center',
+      boxSizing: 'border-box',
+      transition: 'background-color 0.1s ease-out'
+    }}>
+      {/* 좌측: 표준 피치 */}
+      <span style={{ position: 'absolute', left: '16px', color: '#ffffff', fontSize: '15px', fontWeight: '700', textShadow: '0 1px 4px rgba(0,0,0,0.85)', whiteSpace: 'nowrap' }}>
+        A4={baseFreq}Hz
+      </span>
+
+      {/* 중앙 좌측: 현재 음이름 + 옥타브 */}
+      <span style={{ position: 'absolute', right: 'calc(50% + 16px)', color: '#ffffff', fontSize: '34px', fontWeight: '800', textShadow: '0 2px 6px rgba(0,0,0,0.9)', whiteSpace: 'nowrap', letterSpacing: '-0.5px' }}>
+        {activeNote}
+      </span>
+
+      {/* 중앙 우측: 현재 음 + 주파수 */}
+      <span style={{ position: 'absolute', left: 'calc(50% + 16px)', color: '#ffffff', fontSize: '15px', fontWeight: '700', textShadow: '0 1px 4px rgba(0,0,0,0.85)', whiteSpace: 'nowrap' }}>
+        {freqText}
+      </span>
+
+      {/* 실시간 흰색 세로 바늘 */}
+      <div style={{
+        position: 'absolute', left: `${needlePercent}%`, top: '2px', bottom: '2px', width: '5px',
+        transform: 'translateX(-50%)', backgroundColor: '#ffffff', borderRadius: '2px',
+        boxShadow: '0 0 8px rgba(0, 0, 0, 0.8)', transition: 'left 0.06s linear'
+      }} />
+    </div>
+  );
+};
+
 const BOX_STYLE = {
-  container: { width: '100vw', minHeight: '100vh', backgroundColor: '#050a14', color: '#ffffff', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'flex-start', boxSizing: 'border-box', overflowX: 'hidden', overflowY: 'auto', padding: '2vh 2vw', fontFamily: '"Noto Sans KR", sans-serif' },
-  contentWrapper: { width: '100%', maxWidth: '1200px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', alignItems: 'center', minHeight: '96vh', boxSizing: 'border-box', gap: '2vh' },
+  container: { width: '100vw', minHeight: '100vh', backgroundColor: '#050a14', color: '#ffffff', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'flex-start', boxSizing: 'border-box', overflowX: 'hidden', overflowY: 'auto', padding: '2vh 2vw', paddingTop: '10px', fontFamily: '"Noto Sans KR", sans-serif' },
+  contentWrapper: { width: '100%', maxWidth: '1200px', display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', alignItems: 'center', boxSizing: 'border-box', gap: '1vh' },
   selectBox: { background: '#1e293b', color: '#2980e3', border: '2px solid #334155', borderRadius: '14px', padding: '6px 16px', fontSize: 'calc(14px + 0.4vmin)', fontWeight: '600', outline: 'none', fontFamily: 'inherit' },
   micBtn: { borderRadius: '14px', color: 'white', fontWeight: '600', cursor: 'pointer', border: 'none', display: 'flex', alignItems: 'center', gap: '10px', fontSize: 'calc(14px + 0.4vmin)', fontFamily: 'inherit' },
   settingsBtn: { backgroundColor: '#1f2937', color: 'white', borderRadius: '14px', cursor: 'pointer', border: '1px solid #374151', display: 'flex', alignItems: 'center', gap: '10px', fontSize: 'calc(14px + 0.4vmin)', fontFamily: 'inherit' },
@@ -475,16 +628,14 @@ const CHROMATIC_TUNINGS = {
 // =========================================================================
 // 🎯 [완치 개조 완결] 다이아토닉 전용 플랫(b) 도수 매트릭스(2b, 3b, 5b, 6b, 7b) 변환 엔진
 // =========================================================================
-const getCommonDisplayLabel = (noteName, displayLabelType, isTremoloMode) => {
+const getCommonDisplayLabel = (noteName, displayLabelType, isTremoloMode, targetRootKey = 'C') => {
   if (!noteName) return "";
   
-  // 옥타브 숫자를 임시 격리하여 조표 정밀 가공 진입
   let pureLabel = noteName.replace(/\d+/g, '')
     .replace(/[\u0300-\u036f\u0307\u0308\u0323\u0324]/g, '')
     .normalize('NFC')
     .trim();
 
-  // 🎯 다이아토닉 및 크로마틱 룸에서는 무조건 b(플랫) 형태로 선명하게 디스플레이 이조
   if (!isTremoloMode) {
     if (pureLabel === "C#") pureLabel = "Db";
     if (pureLabel === "D#") pureLabel = "Eb";
@@ -499,39 +650,36 @@ const getCommonDisplayLabel = (noteName, displayLabelType, isTremoloMode) => {
     if (pureLabel === "Bb") pureLabel = "A#";
   }
 
-  // 💡 도수 표시 옵션 모드가 가동되었을 때 반환하는 절대 도수 칩
   if (displayLabelType === 'DEG') {
-    if (!isTremoloMode) {
-      // 🅰️/🅱️ 다이아토닉 및 크로마틱 전용: 샵(#) 표기를 지우고 플랫(b) 도수로 전격 개조
-      const names = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"];
-      const sharpNames = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
-      
-      let matchedIndex = names.indexOf(pureLabel);
-      if (matchedIndex === -1) matchedIndex = sharpNames.indexOf(pureLabel);
-      
-      if (matchedIndex !== -1) {
-        // 🎯 [연주자님 지침 정밀 정합]: 1, 2b, 2, 3b, 3, 4, 5b, 5, 6b, 6, 7b, 7 황금 화성학 도수 매핑
+    const names = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"];
+    const sharpNames = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+
+    let matchedIndex = names.indexOf(pureLabel);
+    if (matchedIndex === -1) matchedIndex = sharpNames.indexOf(pureLabel);
+
+    // 🎯 선택된 스케일 루트 키(targetRootKey)를 1도(0)로 계산
+    const pureRoot = (targetRootKey || 'C').replace('L', '').replace('High ', '').trim();
+    let rootIndex = names.indexOf(pureRoot);
+    if (rootIndex === -1) rootIndex = sharpNames.indexOf(pureRoot);
+    const safeRootOffset = rootIndex !== -1 ? rootIndex : 0;
+
+    if (matchedIndex !== -1) {
+      const relativeIndex = (matchedIndex - safeRootOffset + 12) % 12;
+
+      if (!isTremoloMode) {
         const degreeMap = ["1", "2b", "2", "3b", "3", "4", "5b", "5", "6b", "6", "7b", "7"];
-        return degreeMap[matchedIndex];
-      }
-    } else {
-      // 🆃 트레몰로 하모니카 전용: 기존의 순정 샵(#) 도수 규칙 수호 유지
-      const names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
-      const flatNames = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"];
-      
-      let matchedIndex = names.indexOf(pureLabel);
-      if (matchedIndex === -1) matchedIndex = flatNames.indexOf(pureLabel);
-      
-      if (matchedIndex !== -1) {
+        return degreeMap[relativeIndex];
+      } else {
         const degreeMap = ["1", "1#", "2", "2#", "3", "4", "4#", "5", "5#", "6", "6#", "7"];
-        return degreeMap[matchedIndex];
+        return degreeMap[relativeIndex];
       }
     }
   }
   return pureLabel;
 };
 
-function NoteBox({ semi, getNote, activeNote, cents, limit, onStart, onStop, isBlowZone, isDrawZone, isTopBb, holeNum, showOverbanding, selectedTuning, scaleNotesResult, useScaleHighlight, isSliderZone, isTremoloMode, tremoloLabelFn, displayLabelType }) {
+function NoteBox({ semi, getNote, activeNote, cents, limit, onStart, onStop, isBlowZone, isDrawZone, isTopBb, holeNum, showOverbanding, selectedTuning, scaleNotesResult, useScaleHighlight, isSliderZone, isTremoloMode, tremoloLabelFn, displayLabelType, forceColor,
+  scaleRootKey }) {
   const noteName = getNote(semi);
   if (semi === null || !noteName) return <div style={{ width: '100%', height: '100%', margin: '3px 0' }}></div>;
   
@@ -539,9 +687,9 @@ function NoteBox({ semi, getNote, activeNote, cents, limit, onStart, onStop, isB
   const rawNoteWithOctave = noteName; 
 
   let displayLabel = isTremoloMode 
-    ? (typeof tremoloLabelFn === 'function' ? tremoloLabelFn(noteName) : getCommonDisplayLabel(noteName, displayLabelType, true))
-    : getCommonDisplayLabel(noteName, displayLabelType, false);
-    
+    ? (typeof tremoloLabelFn === 'function' ? tremoloLabelFn(noteName) : getCommonDisplayLabel(noteName, displayLabelType, true, scaleRootKey))
+    : getCommonDisplayLabel(noteName, displayLabelType, false, scaleRootKey);
+
   // 💡 플랫(b) 기호가 포함된 도수 글자('2b', '3b', '5b', '6b', '7b')가 필터에 짤려 유실되지 않도록 정규식 안전 가드 고도화
   const isDegreeMode = /^[1-7][#b]?$/.test(displayLabel.trim());
   if (!isDegreeMode) {
@@ -583,9 +731,11 @@ function NoteBox({ semi, getNote, activeNote, cents, limit, onStart, onStop, isB
   if (useScaleHighlight && !isActive && isScaleComponent) { textColor = '#facc15'; }
 
   // 🎯 다이아토닉 및 크로마틱 모드에서도 도수 표시(`DEG`) 작동 시 절대 옥타브 가드 연동 수립
+  // 🎯 이 부분만 수정! (scaleRootKey 전달)
   const dotsInfo = (isTremoloMode || displayLabelType === 'DEG') 
-    ? calculateAbsoluteOctaveDots(rawNoteWithOctave) 
+    ? calculateAbsoluteOctaveDots(rawNoteWithOctave, scaleRootKey) 
     : { position: 'none', count: 0 };
+
 
   const renderOctaveDots = () => {
     if (dotsInfo.position === 'none' || dotsInfo.count === 0) return null;
@@ -659,7 +809,7 @@ function App({ activeMode, onGoHome }) {
 const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW' | 'NUMBER' | 'HIDDEN'
 
 
-  const getTremoloDisplayLabel = (noteName, isTopRow) => {
+  const getTremoloDisplayLabel = (noteName, isTopRow, harpKey = 'C') => {
     if (!noteName) return "";
     
     // 1. 숫자를 제외한 순수 영문 계명 정밀 추출 및 노이즈 기호 전면 청소
@@ -677,7 +827,6 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
 
     // 2. 셋팅 메뉴 옵션(tDisplayLabelType)에 따른 최종 다국적 음이름 치환 연산 기동
     if (tDisplayLabelType === 'KOR') {
-      // 💡 [한글 모드]: 글자를 절대 자르지 않고 "솔#", "레#", "도#", "파#" 형태로 완벽하게 전부 반환합니다!
       const tremoloKoreanMap = {
         "C": "도", "C#": "도#", "D": "레", "D#": "레#", "E": "미", "F": "파", "F#": "파#",
         "G": "솔", "G#": "솔#", "A": "라", "A#": "라#", "B": "시"
@@ -685,15 +834,16 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
       return tremoloKoreanMap[pureLabel] || pureLabel;
     } 
     else if (tDisplayLabelType === 'DEG') {
-      // 💡 [도수 모드]: 글자를 절대 자르지 않고 "1#", "2#", "4#", "5#" 형태로 완벽하게 전부 반환합니다!
       const names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
       const matchedIndex = names.indexOf(pureLabel);
       if (matchedIndex !== -1) {
-        return getDegreeLabel(matchedIndex, tScaleRootKey);
+        // 🎯 메인 화면에서 선택된 하프 키(harpKey)의 순수 루트를 기준으로 1도 도수 계산
+        const pureRoot = (harpKey || tCurrentKey || 'C').replace('L', '').replace('High ', '').trim();
+        return getDegreeLabel(matchedIndex, pureRoot);
       }
     }
 
-    // 기본 스탠다드 영문 모드(ENG): 지우거나 가위질하지 않고 원래 계명 그대로 "C#", "D#", "F#", "G#" 온전히 출력
+    // 기본 스탠다드 영문 모드(ENG)
     return pureLabel;
   };
 
@@ -772,13 +922,32 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
     if (pureLabel === "F#") pureLabel = "Gb";
     if (pureLabel === "G#") pureLabel = "Ab";
     if (pureLabel === "A#") pureLabel = "Bb";
-    if (displayLabelType === 'DEG') {
+        if (displayLabelType === 'DEG') {
       const names = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"];
-      const matchedIndex = names.indexOf(pureLabel);
+      const enharmonicMap = { "C#": "Db", "D#": "Eb", "F#": "Gb", "G#": "Ab", "A#": "Bb" };
+      
+      // 1. 현재 음정의 인덱스(0~11) 찾기 (F# 등 샵 표기 호환 가드 포함)
+      const normalizedNote = enharmonicMap[pureLabel] || pureLabel;
+      const matchedIndex = names.indexOf(normalizedNote);
+
       if (matchedIndex !== -1) {
-        // 연주자님 지침 수렴: C키 오프셋 기준 12반음 절대 도수 맵 테이블 반환
+        // 2. 현재 활성화된 모드의 선택된 하프 키 추출
+        const currentKeyStr = isTremolo 
+          ? (typeof tCurrentKey !== 'undefined' ? tCurrentKey : 'C')
+          : isChrom 
+            ? (typeof cCurrentKey !== 'undefined' ? cCurrentKey : 'C') 
+            : (typeof dCurrentKey !== 'undefined' ? dCurrentKey : 'C');
+        
+        // 'LC', 'High G' 등 접두사 제거 후 순수 루트 음이름 추출
+        const rawRoot = currentKeyStr.replace('L', '').replace('High ', '');
+        const normalizedRoot = enharmonicMap[rawRoot] || rawRoot;
+        const rootIndex = names.indexOf(normalizedRoot);
+        const safeRootOffset = rootIndex !== -1 ? rootIndex : 0;
+
+        // 3. 선택된 키의 루트를 1도(인덱스 0)로 맞춘 상대 반음 거리 계산
+        const relativeIndex = (matchedIndex - safeRootOffset + 12) % 12;
         const degreeMap = ["1", "2b", "2", "3b", "3", "4", "5b", "5", "6b", "6", "7b", "7"];
-        return degreeMap[matchedIndex];
+        return degreeMap[relativeIndex];
       }
     }
     return pureLabel;
@@ -801,6 +970,12 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
   const [centsOff, setCentsOff] = useState(0);
   const [isListening, setIsListening] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showRecordPanel, setShowRecordPanel] = useState(false); 
+  const [showTunerPanel, setShowTunerPanel] = useState(false);
+  const [showTunerSettings, setShowTunerSettings] = useState(false);
+  const [tunerDisplayMode, setTunerDisplayMode] = useState('gauge'); // 'gauge'(각도기 튜너) | 'layer'(홀 레이어 튜너)
+  const [isMonitoring, setIsMonitoring] = useState(true); // 실시간 리버브 모니터링 ON/OFF 상태
+  const monitorGain = useRef(null);    
   const [isPlaying, setIsPlaying] = useState(false);
   /* eslint-disable-next-line no-unused-vars */
   const [fileName, setFileName] = useState("No file");
@@ -849,7 +1024,7 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
   const audioPlaybackRef = useRef(null);
 
   // 하울링 0% 차단 및 마이크 독립 레코더 그래프 빌드
-  useEffect(() => {
+    useEffect(() => {
     const limiter = new Tone.Limiter(-1).toDestination();
     const recordLimiter = new Tone.Limiter(-1.5);
     mixedBus.current = new Tone.Gain(1).connect(recordLimiter);
@@ -858,24 +1033,44 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
     recordLimiter.connect(recorder.current);
 
     mrGain.current = new Tone.Gain(mrVolume);
-    shifter.current = new Tone.PitchShift(pitchKeyOffset);
+    // 음 깨짐 및 울렁거림 방지를 위한 windowSize 최적화
+    shifter.current = new Tone.PitchShift({
+      pitch: pitchKeyOffset,
+      windowSize: 0.08,
+      delayTime: 0,
+      feedback: 0
+    });
     shifter.current.connect(mrGain.current);
     mrGain.current.connect(limiter);
     mrGain.current.connect(mixedBus.current);
 
+    // 🎯 1. 병렬 Send 방식이므로 각 이펙터의 내부 wet은 1.0(100% 잔향만 출력)으로 고정
     stdVerb.current = new Tone.Reverb({ decay: 2.8, wet: 1.0 });
     springVerb.current = new Tone.Reverb({ decay: 3.8, wet: 1.0 });
-    springSlap.current = new Tone.FeedbackDelay({ delayTime: "32n", feedback: 0.2, wet: 0.5 });
-    toneFilter.current = new Tone.Filter(3500, "highpass");
+    springSlap.current = new Tone.FeedbackDelay({ delayTime: "32n", feedback: 0.25, wet: 1.0 });
+    toneFilter.current = new Tone.Filter(2800, "highpass");
 
-    springSlap.current.chain(toneFilter.current, springVerb.current);
-    stdVerb.current.connect(mixedBus.current);
-    springVerb.current.connect(mixedBus.current);
+    // 🎯 2. 리버브 임펄스 응답(IR) 버퍼 즉시 생성 (리버브 무음 버그 방지)
+    stdVerb.current.generate().catch(() => {});
+    springVerb.current.generate().catch(() => {});
+
+    // 🎯 3. 리버브 효과량(reverbWet)을 독립 제어하는 Send Gain 노드 연결
+    const stdSend = new Tone.Gain(useReverb && reverbMode === 'standard' ? reverbWet : 0);
+    const springSend = new Tone.Gain(useReverb && reverbMode === 'spring' ? reverbWet : 0);
+    stdVerb.current._sendGain = stdSend;
+    springVerb.current._sendGain = springSend;
+
+    stdSend.chain(stdVerb.current, mixedBus.current);
+    springSend.chain(springSlap.current, toneFilter.current, springVerb.current, mixedBus.current);
+    monitorGain.current = new Tone.Gain(isMonitoring ? 1 : 0).connect(limiter);
+    stdVerb.current.connect(monitorGain.current);
+    springVerb.current.connect(monitorGain.current);
+
 
     micGain.current = new Tone.Gain(micVolume);
-    micGain.current.connect(mixedBus.current); 
-    micGain.current.connect(stdVerb.current);
-    micGain.current.connect(springSlap.current);
+    micGain.current.connect(mixedBus.current); // 순수 원음(Dry) 녹음 라인
+    micGain.current.connect(stdSend);          // Standard 리버브(Wet) 녹음 라인
+    micGain.current.connect(springSend);       // Spring 리버브(Wet) 녹음 라인
 
     synthGain.current = new Tone.Gain(synthVolume).connect(limiter);
     synthGain.current.connect(mixedBus.current);
@@ -890,6 +1085,8 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
       micGain.current?.dispose();
       synthGain.current?.dispose();
       micInput.current?.dispose();
+      stdVerb.current?._sendGain?.dispose();
+      springVerb.current?._sendGain?.dispose();
       stdVerb.current?.dispose();
       springVerb.current?.dispose();
       springSlap.current?.dispose();
@@ -901,25 +1098,41 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // 🎯 리버브 ON/OFF, 모드(STANDARD/SPRING), 효과량(reverbWet) 실시간 반영
   useEffect(() => {
-    if (!stdVerb.current || !springVerb.current || !springSlap.current) return;
+    if (!stdVerb.current || !springVerb.current) return;
     const activeWet = useReverb ? reverbWet : 0;
-    if (reverbMode === 'standard') {
-      stdVerb.current.wet.rampTo(activeWet, 0.1);
-      springVerb.current.wet.rampTo(0, 0.1);
-      springSlap.current.wet.rampTo(0, 0.1);
-    } else {
-      stdVerb.current.wet.rampTo(0, 0.1);
-      springVerb.current.wet.rampTo(activeWet, 0.1);
-      springSlap.current.wet.rampTo(activeWet * 0.5, 0.1);
+    const stdSend = stdVerb.current._sendGain;
+    const springSend = springVerb.current._sendGain;
+
+    if (stdSend && springSend) {
+      if (reverbMode === 'standard') {
+        stdSend.gain.rampTo(activeWet, 0.1);
+        springSend.gain.rampTo(0, 0.1);
+      } else {
+        stdSend.gain.rampTo(0, 0.1);
+        springSend.gain.rampTo(activeWet, 0.1);
+      }
     }
   }, [useReverb, reverbMode, reverbWet]);
 
+  useEffect(() => {
+    if (monitorGain.current) monitorGain.current.gain.rampTo(isMonitoring ? 1 : 0, 0.05);
+  }, [isMonitoring]);
   useEffect(() => { if (mrGain.current) mrGain.current.gain.rampTo(mrVolume, 0.1); }, [mrVolume]);
   useEffect(() => { if (micGain.current) micGain.current.gain.rampTo(micVolume, 0.1); }, [micVolume]);
   useEffect(() => { if (synthGain.current) synthGain.current.gain.rampTo(synthVolume, 0.1); }, [synthVolume]);
-  useEffect(() => { if (trackPlayer.current) trackPlayer.current.playbackRate = playbackRate; }, [playbackRate]);
-  useEffect(() => { if (shifter.current) shifter.current.pitch = pitchKeyOffset; }, [pitchKeyOffset]);
+  // 🎯 배속(0.3x~3.0x) 변경 시 원음 피치가 변하지 않도록 자동 보정 + 피치 오프셋 통합 적용
+  useEffect(() => {
+    if (trackPlayer.current) {
+      trackPlayer.current.playbackRate = playbackRate;
+    }
+    if (shifter.current) {
+      const ratePitchCompensation = -12 * Math.log2(playbackRate || 1);
+      shifter.current.pitch = pitchKeyOffset + ratePitchCompensation;
+    }
+  }, [playbackRate, pitchKeyOffset]);
+
   // 1. 설정창 내부 스위치 토글 및 하프 키 변경 전조 마스터 핸들러 선언
   const handleHarpKeyChange = (newKey) => {
     setCurrentKey(newKey);
@@ -929,7 +1142,8 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
   };
 
   // 2. 가상돔 고속 라우팅 스위칭용 함수 정의
-  const navigateToCircle = () => {
+  // eslint-disable-next-line no-unused-vars
+  const navigateToCircle = () => { 
     window.location.hash = '#/circle-of-fifths';
   };
 
@@ -1029,7 +1243,7 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
     if (synth.current) synth.current.triggerRelease();
     if (!isListeningRef.current) setActiveNote(null);
   };
-
+// eslint-disable-next-line no-unused-vars
   function autoCorrelate(buf, sampleRate) {
     let SIZE = buf.length, rms = 0;
     for (let i = 0; i < SIZE; i++) rms += buf[i] * buf[i];
@@ -1060,12 +1274,29 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
 
       if (!micInput.current) {
         micInput.current = new Tone.UserMedia();
-        await micInput.current.open();
+        await micInput.current.open({
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false
+        });
         
         analyser.current = Tone.getContext().createAnalyser();
-        analyser.current.fftSize = 512; 
+        analyser.current.fftSize = 2048; 
         
-        micInput.current.connect(analyser.current);
+        // 🎯 1. 튜너 분석 전용 프리앰프 (거리를 두고 불어도 인식되도록 분석 신호만 3.5배 증폭)
+        const tunerPreAmp = Tone.getContext().createGain();
+        tunerPreAmp.gain.value = 3.5;
+
+        // 🎯 2. 튜너 분석 전용 로우패스 필터 (3배음 G 점프 방지)
+        const tunerFilter = Tone.getContext().createBiquadFilter();
+        tunerFilter.type = 'lowpass';
+        tunerFilter.frequency.value = 2400;
+
+        micInput.current.connect(tunerPreAmp);
+        tunerPreAmp.connect(tunerFilter);
+        tunerFilter.connect(analyser.current);
+
+        // 녹음 및 모니터 라인은 증폭/필터 없이 원본 신호 그대로 유지
         micInput.current.connect(micGain.current);
       }
 
@@ -1076,35 +1307,21 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
         if (!analyser.current || !isListeningRef.current) return;
         const buf = new Float32Array(analyser.current.fftSize);
         analyser.current.getFloatTimeDomainData(buf);
-        
-        // 🎯 튜너 감도 감소 실시간 서브 가드 연산 체인 반영
-        const baseThreshold = 0.0004;
-        const dynamicThreshold = baseThreshold * (1 + (sensitivityReduction / 100));
-        
-        let SIZE = buf.length, rms = 0;
-        for (let i = 0; i < SIZE; i++) rms += buf[i] * buf[i];
-        
-        if (Math.sqrt(rms / SIZE) < dynamicThreshold) {
-          if (!synth.current || synth.current.envelope.value === 0) {
-            setActiveNote(null);
-          }
-          animationFrameRef.current = requestAnimationFrame(updateLoop);
-          return;
-        }
 
-        const freq = autoCorrelate(buf, Tone.getContext().sampleRate);
+        const freq = detectFundamentalPitchYIN(buf, Tone.getContext().sampleRate, sensitivityReduction);
 
-        if (freq !== -1 && freq > 120 && freq < 3800) { 
+        if (freq && freq > 120 && freq < 4200) { 
           const n = 12 * Math.log2(freq / baseFreq) + 69;
           const roundedN = Math.round(n);
           const names = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"];
-          const detectedNoteName = names[roundedN % 12] + (Math.floor(roundedN / 12) - 1);
+          const detectedNoteName = names[(roundedN % 12 + 12) % 12] + (Math.floor(roundedN / 12) - 1);
 
           setActiveNote(detectedNoteName);
           setCentsOff(Math.floor((n - roundedN) * 100));
         } else {
           if (!synth.current || synth.current.envelope.value === 0) {
             setActiveNote(null);
+            setCentsOff(0);
           }
         }
         animationFrameRef.current = requestAnimationFrame(updateLoop);
@@ -1207,51 +1424,31 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
   // 💡 [여기서부터 바인딩] 이 return ( 문장 바로 아랫줄부터 Part 3 소스코드가 직관적으로 연결됩니다!
   // -----------------------------------------------------------------------
   return (
-    <div style={BOX_STYLE.container}>
+    <div style={{ ...BOX_STYLE.container, position: 'relative' }}>
       <div style={BOX_STYLE.contentWrapper}>
 
-        {/* ----------------------------------------------------------------------- */}
-        {/* 🛠️ 최상단 제어 툴바 (보내주신 이미지 사양 반영: 다이아토닉 자판 가로폭 동기화 수축 구조) */}
-        {/* ----------------------------------------------------------------------- */}
+        {/* 🛠️ 최상단 제어 툴바 (좌측 Harp Key / 우측 5개 버튼 정렬) */}
         <div style={{ 
           width: '100%', 
           maxWidth: (!isChrom && !isTremolo) ? '1000px' : ((isTremolo || (isChrom && cHoleCount === 16)) ? '100%' : '1200px'),
           margin: '0 auto 1.5vh auto', 
-          display: 'grid',
-          gridTemplateColumns: isTremolo ? 'repeat(24, minmax(0, 1fr))' : (isChrom ? `repeat(${cHoleCount}, minmax(0, 1fr))` : 'repeat(10, minmax(0, 1fr))'),
-          gap: '1vmin',                     
+          display: 'flex',
+          justifyContent: 'space-between',
           alignItems: 'center',
           boxSizing: 'border-box', 
           flexShrink: 1,                    
-          fontSize: 'calc(10px + 0.4vmin)'  
+          fontSize: 'calc(10px + 0.4vmin)',
+          position: 'relative',
+          zIndex: 400
         }}>
 
-          
-          {/* [1번홀 부근 상공 영역]: Harp Key 및 5도권, 포탈 홈 복귀 버튼 통합 매립 */}
-          <div style={{ 
-            gridColumn: isTremolo ? 'span 6' : 'span 3', 
-            display: 'flex', 
-            alignItems: 'center', 
-            gap: '10px',
-            width: '100%',
-            boxSizing: 'border-box'
-          }}>
-            <button 
-              onClick={onGoHome}
-              style={{ ...BOX_STYLE.settingsBtn, height: '45px', padding: '0 14px', display: 'flex', alignItems: 'center', justifyContent: 'center', backgroundColor: '#1e293b', borderColor: '#475569', flexShrink: 0 }}
-              title="Return to Main Portal Hub"
-            >
-              <Home size={18} style={{ color: '#10b981' }} />
-            </button>
-
+          {/* 좌측: Harp Key 선택 영역 */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
             <span style={{ fontSize: '18px', fontWeight: '900', color: '#94a3b8', whiteSpace: 'nowrap' }}>
               Harp Key
             </span>
-            
-                        {/* 🎯 [완치 완결 핵심 패치]: 크로마틱 잠금 해제 및 다이아토닉/트레몰로 삼원 통합 셀렉터 엔진 */}
             <select 
-              style={{ ...BOX_STYLE.selectBox, height: '45px', padding: '0 12px', display: 'flex', alignItems: 'center', flexShrink: 0, pointerEvents: 'auto', cursor: 'pointer' }} 
-              // 💡 기종에 맞는 실시간 상태 변수를 영리하게 자동 역추적 바인딩
+              style={{ ...BOX_STYLE.selectBox, height: '45px', padding: '0 14px', display: 'flex', alignItems: 'center', flexShrink: 0, pointerEvents: 'auto', cursor: 'pointer' }} 
               value={isTremolo ? tCurrentKey : (isChrom ? cCurrentKey : currentKey)} 
               onChange={(e) => {
                 const val = e.target.value;
@@ -1259,13 +1456,14 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
                   setTCurrentKey(val);
                   setTScaleRootKey(val);
                 } else if (isChrom) {
-                  // 🎯 크로마틱 하프키 선택 시 cCurrentKey를 실시간으로 동적 변조 처리 가동!
+                  const pureRootKey = val.replace('L', '').replace('High ', '');
                   setCCurrentKey(val);
+                  setCScaleRootKey(pureRootKey);
+                  setCSelectedScale('Major / Ionian');
                 } else {
                   handleHarpKeyChange(val);
                 }
               }}
-              // 💡 크로마틱 모드일 때 마우스 클릭을 가로막던 disabled={isChrom} 잠금장치를 원천 소각해 해제했습니다!
               disabled={false} 
             >
               {isTremolo ? (
@@ -1273,7 +1471,6 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
                   <option key={k} value={k}>{k}</option>
                 ))
               ) : isChrom ? (
-                // 🎯 크로마틱 모드일 때 C 하나로 잠겨있던 리스트를 12개 반음 조표 전체로 완전 개방 복원!
                 ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"].map(k => (
                   <option key={k} value={k}>{k}</option>
                 ))
@@ -1281,63 +1478,320 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
                 !isLowKey ? Object.keys(standardKeys).map(k => <option key={k} value={k}>{k}</option>) : Object.keys(lowKeys).map(k => <option key={k} value={k}>{k}</option>)
               )}
             </select>
-
-            
-            <button 
-              onClick={navigateToCircle} 
-              style={{ ...BOX_STYLE.circleBtn, height: '45px', padding: '0 14px', display: 'flex', alignItems: 'center', justifyContent: 'center', whiteSpace: 'nowrap', flexShrink: 0 }}
-            >
-              Circle of Fifths
-            </button>
           </div>
 
-          {/* 중간 공백 필터 */}
-          {Array.from({ length: isTremolo ? 16 : (isChrom ? (cHoleCount === 16 ? 11 : 7) : 5) }).map((_, bIdx) => <div key={bIdx} />)}
+          {/* 우측: [Home] - [RECORD] - [TUNNER] - [Mic] - [Settings] 버튼 그룹 */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <button onClick={onGoHome} style={{ ...BOX_STYLE.settingsBtn, height: '45px', padding: '0 14px', display: 'flex', alignItems: 'center', justifyContent: 'center', backgroundColor: '#1e293b', borderColor: '#475569', borderRadius: '12px', flexShrink: 0 }} title="Return to Main Portal Hub">
+              <Home size={18} style={{ color: '#10b981' }} />
+            </button>
 
-          {/* 🔴 [끝에서 2번째 홀 위치 도킹] 마이크 활성화 버튼 */}
-          <div style={{ width: '100%', display: 'flex', justifyContent: 'center', gridColumn: isTremolo ? 'span 1' : 'auto' }}>
+            <button onClick={() => setShowRecordPanel(prev => !prev)} style={{ height: '45px', padding: '0 16px', borderRadius: '12px', backgroundColor: showRecordPanel ? '#2563eb' : '#1e293b', border: showRecordPanel ? '1px solid #60a5fa' : '1px solid #475569', color: '#ffffff', fontSize: '13px', fontWeight: '800', letterSpacing: '0.5px', cursor: 'pointer', flexShrink: 0 }}>
+              RECORD
+            </button>
+
             <button 
-              onClick={isListening ? stopMic : startMic} 
-              style={{ 
-                ...BOX_STYLE.micBtn, 
-                height: '45px', 
-                width: '100%',          
-                padding: 0,               
-                display: 'flex', 
-                alignItems: 'center', 
-                justifyContent: 'center', 
-                backgroundColor: isListening ? '#ef4444' : '#2563eb',
-                borderRadius: '12px',
-                transition: 'all 0.15s'
-              }}
-              title={isListening ? 'MIC ACTIVE' : 'START MIC'}
+              onClick={() => {
+                if (showTunerPanel) {
+                  setShowTunerPanel(false);
+                  setShowTunerSettings(false);
+                } else {
+                  setTunerDisplayMode('gauge'); // 기본은 각도기 튜너로 시작
+                  setShowTunerPanel(true);
+                }
+              }} 
+              style={{ height: '45px', padding: '0 16px', borderRadius: '12px', backgroundColor: showTunerPanel ? '#2563eb' : '#1e293b', border: showTunerPanel ? '1px solid #60a5fa' : '1px solid #475569', color: '#ffffff', fontSize: '13px', fontWeight: '800', letterSpacing: '0.5px', cursor: 'pointer', flexShrink: 0 }}
             >
+              TUNNER
+            </button>
+
+            <button onClick={isListening ? stopMic : startMic} style={{ ...BOX_STYLE.micBtn, height: '45px', width: '56px', padding: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', backgroundColor: isListening ? '#ef4444' : '#2563eb', borderRadius: '12px', flexShrink: 0 }} title={isListening ? 'MIC ACTIVE' : 'START MIC'}>
               <Mic size={20} style={{ color: '#ffffff' }} />
             </button>
-          </div>
 
-          {/* ⚙️ [가장 마지막 홀 위치 도킹] 세팅 버튼 */}
-          <div style={{ width: '100%', display: 'flex', justifyContent: 'center', gridColumn: isTremolo ? 'span 1' : 'auto' }}>
-            <button 
-              onClick={() => setShowSettings(true)} 
-              style={{ 
-                ...BOX_STYLE.settingsBtn, 
-                height: '45px', 
-                width: '100%',          
-                padding: 0,               
-                display: 'flex', 
-                alignItems: 'center', 
-                justifyContent: 'center',
-                borderRadius: '12px'
-              }}
-              title="Settings"
-            >
+            <button onClick={() => setShowSettings(true)} style={{ ...BOX_STYLE.settingsBtn, height: '45px', width: '48px', padding: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: '12px', flexShrink: 0 }} title="Settings">
               <Settings size={20} />
             </button>
           </div>
-        </div> {/* 👈 Part 3가 정확하게 마감되는 도킹선 완료 */}
+        </div>
+ 
+        {/* 🎯 [공통 오버레이 2] TUNNER 대형 반원형 게이지 레이어 (3대 모드 공통 적용) */}
+        {/* 🎯 [공통 오버레이 2] TUNNER 대형 반원형 게이지 */}
+        {showTunerPanel && tunerDisplayMode === 'gauge' && (() => {
+          const activeBaseFreq = (isTremolo ? tBaseFreq : (isChrom ? cBaseFreq : dBaseFreq)) || 442;
+          const activeTol = Math.max(1, Math.min(50, Number(tolerance) || 5));
+          const isInTune = Boolean(activeNote) && Math.abs(centsOff || 0) <= activeTol;
 
-    
+          // Tolerance 설정값에 맞춰 녹색 허용 구간 각도기 호(Arc) 좌표 동적 계산 (-50~+50 cents = -80°~+80°)
+          // const halfAngleDeg = (activeTol / 50) * 80;
+          // const rad = (halfAngleDeg * Math.PI) / 180;
+          // const arcR = 130;
+          // const x1 = (160 - arcR * Math.sin(rad)).toFixed(2);
+          // const y1 = (160 - arcR * Math.cos(rad)).toFixed(2);
+          // const x2 = (160 + arcR * Math.sin(rad)).toFixed(2);
+          // const y2 = (160 - arcR * Math.cos(rad)).toFixed(2);
+          // const largeArcFlag = halfAngleDeg > 90 ? 1 : 0;
+          // const tolArcPath = `M ${x1} ${y1} A ${arcR} ${arcR} 0 ${largeArcFlag} 1 ${x2} ${y2}`;
+
+          // 바늘 회전 각도 (-50~+50 cents -> -80°~+80°)
+          // const needleDeg = Math.max(-82, Math.min(82, (centsOff || 0) * 1.6));
+
+                    return (
+            <div style={{
+              position: 'absolute', top: '76px', left: '50%', transform: 'translateX(-50%)',
+              width: '94%', maxWidth: '640px', zIndex: 510,
+              backgroundColor: isInTune ? 'rgba(16, 48, 32, 0.94)' : 'rgba(26, 30, 38, 0.94)',
+              backdropFilter: 'blur(8px)',
+              border: isInTune ? '1px solid #15803d' : '1px solid #334155',
+              borderRadius: '16px', padding: '20px 24px 0px 24px',
+              boxShadow: '0 18px 40px rgba(0, 0, 0, 0.8)',
+              display: 'flex', flexDirection: 'column', alignItems: 'center', boxSizing: 'border-box',
+              overflow: 'hidden',
+              transition: 'background-color 0.15s, border-color 0.15s'
+            }}>
+
+              {/* 상단 헤더: 표준 피치 | 측정 음정 및 Hz | 기어 설정 및 닫기 버튼 */}
+              <div style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                <span style={{ color: '#e2e8f0', fontSize: '18px', fontWeight: '600' }}>
+                  A4 = {activeBaseFreq}Hz
+                </span>
+
+                <span style={{ color: '#fbbf24', fontSize: '16px', fontWeight: '700' }}>
+                  {(() => {
+                    if (!activeNote) return '--- : 0Hz';
+                    const match = String(activeNote).match(/^([A-G][#b]?)(-?\d+)$/);
+                    if (!match) return `${activeNote}`;
+                    const semiMap = { "C": 0, "C#": 1, "Db": 1, "D": 2, "D#": 3, "Eb": 3, "E": 4, "F": 5, "F#": 6, "Gb": 6, "G": 7, "G#": 8, "Ab": 8, "A": 9, "A#": 10, "Bb": 10, "B": 11 };
+                    const midi = (parseInt(match[2], 10) + 1) * 12 + (semiMap[match[1]] ?? 0);
+                    const calcHz = activeBaseFreq * Math.pow(2, ((midi - 69) + ((centsOff || 0) / 100)) / 12);
+                    return `${activeNote} : ${Math.round(calcHz)}Hz`;
+                  })()}
+                </span>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <button
+                    onClick={() => setShowTunerSettings(prev => !prev)}
+                    style={{
+                      background: showTunerSettings ? '#2563eb' : 'transparent',
+                      border: 'none', borderRadius: '8px', padding: '4px',
+                      color: showTunerSettings ? '#ffffff' : '#94a3b8', cursor: 'pointer', display: 'flex', alignItems: 'center'
+                    }}
+                    title="튜너 세부 설정"
+                  >
+                    <Settings size={20} />
+                  </button>
+                  <button
+                    onClick={() => { setShowTunerPanel(false); setShowTunerSettings(false); }}
+                    style={{ background: 'transparent', border: 'none', color: '#64748b', cursor: 'pointer', fontSize: '18px', fontWeight: 'bold', lineHeight: 1 }}
+                    title="튜너 닫기"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+
+              {/* ⚙️ 기어 클릭 시 열리는 튜너 전용 설정 패널 */}
+              {showTunerSettings && (
+                <div style={{
+                  width: '100%', backgroundColor: '#111827', border: '1px solid #334155',
+                  borderRadius: '10px', padding: '12px 14px', marginBottom: '12px',
+                  display: 'flex', flexDirection: 'column', gap: '10px', boxSizing: 'border-box'
+                }}>
+                  {/* 🎯 [맨 윗줄에 추가] 각도기 튜너 / 홀 레이어 튜너 전환 스위치 */}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #1e293b', paddingBottom: '8px' }}>
+                    <span style={{ color: '#cbd5e1', fontSize: '13px', fontWeight: '700' }}>튜너 표시 방식</span>
+                    <div style={{ display: 'flex', gap: '6px' }}>
+                      <button
+                        onClick={() => setTunerDisplayMode('gauge')}
+                        style={{
+                          padding: '5px 10px', borderRadius: '6px', border: 'none', fontSize: '12px', fontWeight: '700', cursor: 'pointer',
+                          backgroundColor: tunerDisplayMode === 'gauge' ? '#2563eb' : '#334155', color: '#ffffff'
+                        }}
+                      >
+                        각도기 튜너
+                      </button>
+                      <button
+                        onClick={() => { setTunerDisplayMode('layer'); setShowTunerSettings(false); }}
+                        style={{
+                          padding: '5px 10px', borderRadius: '6px', border: 'none', fontSize: '12px', fontWeight: '700', cursor: 'pointer',
+                          backgroundColor: tunerDisplayMode === 'layer' ? '#10b981' : '#334155', color: tunerDisplayMode === 'layer' ? '#050a14' : '#ffffff'
+                        }}
+                      >
+                        홀 레이어 튜너
+                      </button>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ color: '#cbd5e1', fontSize: '13px', fontWeight: '600' }}>표준 피치 (A4)</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <button
+                        onClick={() => {
+                          const next = Math.max(430, activeBaseFreq - 1);
+                          if (isTremolo && typeof setTBaseFreq === 'function') setTBaseFreq(next);
+                          else if (isChrom && typeof setCBaseFreq === 'function') setCBaseFreq(next);
+                          else if (typeof setDBaseFreq === 'function') setDBaseFreq(next);
+                        }}
+                        style={{ width: '26px', height: '26px', borderRadius: '6px', border: 'none', backgroundColor: '#334155', color: '#fff', fontWeight: 'bold', cursor: 'pointer' }}
+                      >-</button>
+                      <span style={{ color: '#60a5fa', fontSize: '14px', fontWeight: '700', minWidth: '52px', textAlign: 'center' }}>{activeBaseFreq}Hz</span>
+                      <button
+                        onClick={() => {
+                          const next = Math.min(450, activeBaseFreq + 1);
+                          if (isTremolo && typeof setTBaseFreq === 'function') setTBaseFreq(next);
+                          else if (isChrom && typeof setCBaseFreq === 'function') setCBaseFreq(next);
+                          else if (typeof setDBaseFreq === 'function') setDBaseFreq(next);
+                        }}
+                        style={{ width: '26px', height: '26px', borderRadius: '6px', border: 'none', backgroundColor: '#334155', color: '#fff', fontWeight: 'bold', cursor: 'pointer' }}
+                      >+</button>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ color: '#cbd5e1', fontSize: '13px', fontWeight: '600' }}>튜너 허용 오차 (Tolerance)</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <input
+                        type="range" min="1" max="25" step="1" value={activeTol}
+                        onChange={(e) => typeof setTolerance === 'function' && setTolerance(Number(e.target.value))}
+                        style={{ width: '100px', height: '4px' }}
+                      />
+                      <span style={{ color: '#84cc16', fontSize: '13px', fontWeight: '700', minWidth: '46px', textAlign: 'right' }}>±{activeTol}c</span>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ color: '#cbd5e1', fontSize: '13px', fontWeight: '600' }}>Tuner Sensitivity Reduction</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <input
+                        type="range" min="0" max="100" step="5"
+                        value={typeof sensitivityReduction !== 'undefined' ? sensitivityReduction : 50}
+                        onChange={(e) => typeof setSensitivityReduction === 'function' && setSensitivityReduction(Number(e.target.value))}
+                        style={{ width: '100px', height: '4px' }}
+                      />
+                      <span style={{ color: '#fbbf24', fontSize: '13px', fontWeight: '700', minWidth: '46px', textAlign: 'right' }}>
+                        {typeof sensitivityReduction !== 'undefined' ? sensitivityReduction : 50}%
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+              {/* 중앙 반원형 아날로그 게이지 (-50/+50 바닥 밀착 + 녹색 허용구간 눈금 정밀 일치) */}
+              <svg viewBox="0 0 320 162" style={{ width: '100%', maxWidth: '580px', display: 'block', overflow: 'visible', marginTop: '6px' }}>
+                {(() => {
+                  const cx = 160;
+                  const cy = 162;
+                  const rInner = 123;
+                  const rOuter = 137;
+                  const arcR = 130; // rInner(123)와 rOuter(137)의 정중앙 반지름 (두께 14px -> 123~137 완벽 일치)
+
+                  // ±50 cents = ±90° (좌우 -50, +50 눈금이 바닥선 y=162에 수평으로 딱 닿음)
+                  const tolDeg = Math.min(90, (activeTol / 50) * 90);
+                  const tolRad = (tolDeg * Math.PI) / 180;
+                  const gx1 = (cx - arcR * Math.sin(tolRad)).toFixed(2);
+                  const gy1 = (cy - arcR * Math.cos(tolRad)).toFixed(2);
+                  const gx2 = (cx + arcR * Math.sin(tolRad)).toFixed(2);
+                  const gy2 = (cy - arcR * Math.cos(tolRad)).toFixed(2);
+                  const exactTolArc = `M ${gx1} ${gy1} A ${arcR} ${arcR} 0 0 1 ${gx2} ${gy2}`;
+
+                  const fullNeedleDeg = Math.max(-90, Math.min(90, (centsOff || 0) * 1.8));
+
+                  return (
+                    <>
+                      {/* 1. 허용 오차 범위 진입 시 내부 반원 짙은 녹색 하이라이트 */}
+                      {isInTune && (
+                        <path d={`M ${cx - arcR} ${cy} A ${arcR} ${arcR} 0 0 1 ${cx + arcR} ${cy} Z`} fill="rgba(21, 128, 61, 0.35)" />
+                      )}
+
+                      {/* 2. 동적 Tolerance 허용 구간 녹색 호 (눈금선과 1px 오차 없이 밀착) */}
+                      <path
+                        d={exactTolArc}
+                        fill="none"
+                        stroke={isInTune ? '#15803d' : '#84cc16'}
+                        strokeWidth="14"
+                        strokeLinecap="butt"
+                      />
+
+                      {/* 3. 10 단위 주 눈금(굵기 2.6) & 사이 세부 눈금(1/2 굵기 1.3) */}
+                      {Array.from({ length: 51 }).map((_, idx) => {
+                        const cent = -50 + idx * 2; // -50 ~ +50 (2센트 간격)
+                        // 녹색 영역 안쪽 눈금은 비우고, 경계선(±activeTol)부터 바깥쪽 눈금은 빈틈없이 출력
+                        if (Math.abs(cent) < activeTol) return null;
+
+                        const isMajor = cent % 10 === 0;
+                        const angleRad = ((cent / 50) * 90 * Math.PI) / 180;
+
+                        const tx1 = (cx + rInner * Math.sin(angleRad)).toFixed(2);
+                        const ty1 = (cy - rInner * Math.cos(angleRad)).toFixed(2);
+                        const tx2 = (cx + rOuter * Math.sin(angleRad)).toFixed(2);
+                        const ty2 = (cy - rOuter * Math.cos(angleRad)).toFixed(2);
+
+                        return (
+                          <line
+                            key={cent}
+                            x1={tx1}
+                            y1={ty1}
+                            x2={tx2}
+                            y2={ty2}
+                            stroke={isMajor ? '#cbd5e1' : '#64748b'}
+                            strokeWidth={isMajor ? '2.6' : '1.3'}
+                            strokeLinecap="butt"
+                          />
+                        );
+                      })}
+
+                      {/* 4. 눈금 숫자 (-50 ~ +50: 눈금 바깥쪽 원호에 겹침 없이 정렬) */}
+                      {[-50, -40, -30, -20, -10, 0, 10, 20, 30, 40, 50].map((val) => {
+                        const rad = ((val / 50) * 90 * Math.PI) / 180;
+                        const rText = 149;
+                        const lx = (cx + rText * Math.sin(rad)).toFixed(1);
+                        // -50, +50 숫자는 바닥에서 잘리지 않도록 살짝 위(y=157)에 배치
+                        const ly = Math.abs(val) === 50 ? 157 : (cy - rText * Math.cos(rad) + 3).toFixed(1);
+
+                        return (
+                          <text
+                            key={val}
+                            x={lx}
+                            y={ly}
+                            fill={val === 0 ? (isInTune ? '#22c55e' : '#84cc16') : '#94a3b8'}
+                            fontSize={val === 0 ? '12' : '10.5'}
+                            fontWeight={val === 0 ? 'bold' : '600'}
+                            textAnchor="middle"
+                            style={{ userSelect: 'none' }}
+                          >
+                            {val}
+                          </text>
+                        );
+                      })}
+
+                      {/* 5. 각도기 내부 공간 대형 음이름 + 옥타브 표시 */}
+                      <text
+                        x={cx}
+                        y="124"
+                        textAnchor="middle"
+                        fill={isInTune ? '#22c55e' : '#64748b'}
+                        fontSize="74"
+                        fontWeight="800"
+                        style={{ fontFamily: 'system-ui, -apple-system, sans-serif', userSelect: 'none' }}
+                      >
+                        {activeNote || '--'}
+                      </text>
+
+                      {/* 6. 빨간색 튜너 바늘 (피벗이 바닥 정중앙 160, 162에 밀착) */}
+                      <g transform={`translate(${cx}, ${cy}) rotate(${fullNeedleDeg})`}>
+                        <polygon points="-2.8,0 2.8,0 1.1,-140 -1.1,-140" fill="#ef4444" />
+                      </g>
+                    </>
+                  );
+                })()}
+              </svg>
+            </div>
+          );
+        })()}  {/*  👈 반드시 '})()}' 형태로 괄호가 2번 닫혀야 합니다! */}
+
+        
+
+
+   
                 {/* ----------------------------------------------------------------------- */}
         {/* 🅰️ [파트 1/2 완치본] 다이아토닉 모드 전용 10홀 그리드 렌더링 엔진 분기 */}
         {/* ----------------------------------------------------------------------- */}
@@ -1349,28 +1803,63 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
               return (
                 <div key={i} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', position: 'relative', width: '7.4vw', maxWidth: '80px' }}>
                   
-                  {/* 1. 상단 오버 존 스택 구역 */}
-                  <div style={{ display: 'flex', flexDirection: 'column-reverse', gap: '8px', height: 'calc(29.6vw + 24px)', maxHeight: '344px', width: '100%', justifyContent: 'start', alignItems: 'center', boxSizing: 'border-box', marginBottom: '10px' }}>
-                    {ACTIVE_LAYOUT.topSpecials[i]?.map((semiVal, tIdx) => (
-                      <div key={tIdx} style={{ width: '100%', height: '7.4vw', maxHeight: '80px', visibility: semiVal === null ? 'hidden' : 'visible', flexShrink: 0 }}>
-                        {/* 💡 [완치 완결]: displayLabelType을 완벽하게 주입하여 도수 온오프 신호를 격자에 직결 전달합니다. */}
-                        <NoteBox semi={semiVal} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} isBlowZone={true} holeNum={h} showOverbanding={showOverbanding} selectedTuning={selectedTuning} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} displayLabelType={displayLabelType}/>
+                  {/* 1. 상단 오버 존 스택 구역 (하모닉 튜닝 10번 홀 3칸까지 모두 가려짐 없이 표시) */}
+                  <div style={{ display: 'flex', flexDirection: 'column-reverse', gap: '6px', height: 'calc(13.8vw + 12px)', maxHeight: '156px', width: '100%', justifyContent: 'start', alignItems: 'center', boxSizing: 'border-box', marginBottom: '6px' }}>
+                    {ACTIVE_LAYOUT.topSpecials[i]?.slice(0, 3).map((semiVal, tIdx) => (
+                      <div key={tIdx} style={{ width: '100%', height: '4.6vw', maxHeight: '48px', visibility: semiVal === null ? 'hidden' : 'visible', flexShrink: 0, overflow: 'hidden' }}>
+                        <NoteBox semi={semiVal} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} isBlowZone={true} holeNum={h} showOverbanding={showOverbanding} selectedTuning={selectedTuning} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} displayLabelType={displayLabelType} harpKey={dCurrentKey} />
                       </div>
                     ))}
                   </div>
 
                   {/* 2. 표준 블로우 행 */}
-                  <div style={{ width: '100%', height: '7.4vw', maxHeight: '80px', flexShrink: 0, marginBottom: '12px' }}>
-                    <NoteBox semi={ACTIVE_LAYOUT.blow[i]} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} displayLabelType={displayLabelType} />
+                  <div style={{ width: '100%', height: '4.6vw', maxHeight: '48px', flexShrink: 0, marginBottom: '6px', overflow: 'hidden' }}>
+                    <NoteBox semi={ACTIVE_LAYOUT.blow[i]} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} displayLabelType={displayLabelType} harpKey={dCurrentKey} />
                   </div>
                   
-                  {/* 3. 중앙 가이드 홀 번호 행 및 스케일 칩 레이어 */}
-                  <div style={{ ...BOX_STYLE.holeNumber, margin: '0 0 4px 0', position: 'relative', width: '100%' }}>
-                    {h}
-                    {i === 0 && (
-                      <div style={{ 
-                        width: '650px', display: 'flex', flexDirection: 'row', flexWrap: 'nowrap', alignItems: 'center', justifyContent: 'flex-start', gap: '14px', position: 'absolute', top: 'max(-255px, calc(-29.6vw - 42px))', left: '0px', zIndex: 300, backgroundColor: 'transparent', backdropFilter: 'none', border: 'none', padding: 0, boxSizing: 'border-box', pointerEvents: 'none', boxShadow: 'none', overflow: 'hidden' 
+                                    {/* 3. 중앙 가이드 홀 번호 행 + 통합 레이어 튜너 */}
+                  <div style={{ ...BOX_STYLE.holeNumber, height: '4.6vw', maxHeight: '48px', margin: '0 0 6px 0', position: 'relative', width: '100%', boxSizing: 'border-box', overflow: 'visible' }}>
+              
+                    <span style={{ position: 'relative', zIndex: 25, color: (showTunerPanel && tunerDisplayMode === 'layer' && activeNote) ? '#ffffff' : '#94a3b8' }}>
+                      {h}
+                    </span>
+
+                    {/* 레이어 튜너 켜졌을 때 10번 홀 우측 상단에 깔끔한 '각도기 튜너' 복귀 버튼 배치 */}
+                    {showTunerPanel && tunerDisplayMode === 'layer' && h === 10 && (
+                      <div style={{
+                        position: 'absolute',
+                        top: 'max(-145px, calc(-9.2vw - 12px))',
+                        right: '0px',
+                        zIndex: 300,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        backgroundColor: 'rgba(15, 23, 42, 0.9)',
+                        border: '1px solid #334155',
+                        borderRadius: '10px',
+                        padding: '4px 10px',
+                        whiteSpace: 'nowrap'
                       }}>
+                        <span style={{ color: '#fbbf24', fontSize: '12px', fontWeight: '700' }}>
+                          {activeNote ? `${activeNote} (${centsOff > 0 ? `+${centsOff}` : centsOff}c)` : `±${tolerance}c`}
+                        </span>
+                        <button
+                          onClick={() => setTunerDisplayMode('gauge')}
+                          style={{ background: '#2563eb', border: 'none', borderRadius: '6px', color: '#fff', padding: '3px 8px', fontSize: '11px', fontWeight: '700', cursor: 'pointer', whiteSpace: 'nowrap' }}
+                        >
+                          각도기 튜너
+                        </button>
+                      </div>
+                    )}
+
+
+                     {i === 0 && (
+                      <div style={{ 
+                        width: '650px', display: 'flex', flexDirection: 'row', flexWrap: 'nowrap', alignItems: 'center', justifyContent: 'flex-start', gap: '14px', position: 'absolute', 
+                        top: 'max(-155px, calc(-15.2vw - 12px))', // 👈 10번 홀 두 번째 줄(Bb) 높이와 수평 정렬
+                        left: '0px', zIndex: 300, backgroundColor: 'transparent', backdropFilter: 'none', border: 'none', padding: 0, boxSizing: 'border-box', pointerEvents: 'none', boxShadow: 'none', overflow: 'hidden' 
+                      }}>
+
                         <div style={{ display: 'flex', flexDirection: 'row', flexWrap: 'nowrap', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
                           <span style={{ fontSize: '18px', fontWeight: '600', color: '#2980e3', letterSpacing: '-0.3px', whiteSpace: 'nowrap', textShadow: '0 2px 4px rgba(0,0,0,0.9)', fontFamily: 'inherit' }}>
                             {scaleRootKey} {selectedScale}
@@ -1391,31 +1880,35 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
                   </div>
 
                   {/* 4. 표준 드로우 행 */}
-                  <div style={{ width: '100%', height: '7.4vw', maxHeight: '80px', flexShrink: 0, marginBottom: '10px' }}>
-                    <NoteBox semi={ACTIVE_LAYOUT.draw[i]} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} displayLabelType={displayLabelType} />
+                  <div style={{ width: '100%', height: '4.6vw', maxHeight: '48px', flexShrink: 0, marginBottom: '6px', overflow: 'hidden' }}>
+                    <NoteBox semi={ACTIVE_LAYOUT.draw[i]} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} displayLabelType={displayLabelType} harpKey={dCurrentKey} />
                   </div>
 
-                  {/* 5. 하단 벤딩 존 스택 구역 */}
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', height: 'calc(22.2vw + 16px)', maxHeight: '256px', width: '100%', justifyContent: 'start', alignItems: 'center' }}>
+                  {/* 5. 하단 벤딩 존 스택 구역 (마시는 음 4칸 높이 고정으로 크레딧 바닥선 기준 확보) */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', height: 'calc(18.4vw + 18px)', maxHeight: '210px', width: '100%', justifyContent: 'start', alignItems: 'center' }}>
                     {ACTIVE_LAYOUT.bottomSpecials[i]?.map((semiVal, sIdx) => (
-                      <div key={sIdx} style={{ width: '100%', height: '7.4vw', maxHeight: '80px', visibility: semiVal === null ? 'hidden' : 'visible', flexShrink: 0 }}>
-                        <NoteBox semi={semiVal} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} isDrawZone={true} holeNum={h} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} displayLabelType={displayLabelType} />
+                      <div key={sIdx} style={{ width: '100%', height: '4.6vw', maxHeight: '48px', visibility: semiVal === null ? 'hidden' : 'visible', flexShrink: 0, overflow: 'hidden' }}>
+                        <NoteBox semi={semiVal} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} isDrawZone={true} holeNum={h} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} displayLabelType={displayLabelType} harpKey={dCurrentKey} />
                       </div>
                     ))}
                   </div>
 
-                  {/* 다이아토닉 푸터 저작권 바인딩 */}
-                  {h === 10 && (
+                  {/* 다이아토닉 푸터 저작권 바인딩 (마시는 음 4번째 칸 하단 라인 일치 + 10번 홀 우측 끝선 기준 10px 여백 정렬) */}
+                                    {/* 다이아토닉 푸터 저작권 바인딩 (3번 홀 3번째 칸 'Ab' 하단 라인에 정확히 일치) */}
+                    {h === 10 && (
                     <div style={{ 
-                      position: 'absolute', bottom: 'calc(-10px - 1vh)', right: '0px', width: 'calc(6 * 8.5vw + 50px)', maxWidth: '650px', display: 'flex', flexDirection: 'column', alignItems: 'flex-end', pointerEvents: 'none', zIndex: 10, fontFamily: 'inherit', lineHeight: '1.35' 
+                      position: 'absolute', 
+                      bottom: 'min(calc(4.6vw + 6px), 54px)', // 👈 빈 4번째 칸 높이만큼 위로 올려 3번 홀 'Ab' 바닥선과 일치
+                      right: '10px', width: '58%', maxWidth: '520px', display: 'flex', flexDirection: 'column', alignItems: 'flex-end', pointerEvents: 'none', zIndex: 10, fontFamily: 'inherit', lineHeight: '1.3' 
                     }}>
-                      <div style={{ fontSize: 'calc(12px + 0.4vw)', minFontSize: '12px', fontWeight: '600', color: '#64748b', marginBottom: '2px' }}>
+
+                      <div style={{ fontSize: '16px', fontWeight: '600', color: '#64748b', marginBottom: '2px', whiteSpace: 'nowrap' }}>
                         [ {selectedTuning.toUpperCase()} TUNING | SCALE : {selectedScale.toUpperCase()} ]
                       </div>
-                      <div style={{ fontSize: 'calc(16px + 1.2vw)', minFontSize: '15px', fontWeight: '600', color: '#10b981', marginBottom: '4px', letterSpacing: '-0.3px', whiteSpace: 'nowrap' }}>
+                      <div style={{ fontSize: 'calc(18px + 0.8vw)', fontWeight: '600', color: '#10b981', marginBottom: '3px', letterSpacing: '-0.3px', whiteSpace: 'nowrap' }}>
                         Diatonic Harmonica Training Center
                       </div>
-                      <div style={{ color: '#475569', fontSize: 'calc(10px + 0.3vw)', minFontSize: '11px', fontWeight: '600', whiteSpace: 'nowrap' }}>
+                      <div style={{ color: '#475569', fontSize: '12px', fontWeight: '600', whiteSpace: 'nowrap' }}>
                         Copyright ⓒ 2026 CoffeeBada Lee, ChoongKoo All Rights Reserved.
                       </div>
                     </div>
@@ -1424,6 +1917,19 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
                 </div>
               );
             })}
+{/* 🎯 다이아토닉 홀 번호 행(1~10번 전체 폭)에 1px 오차 없이 겹치는 레이어 트랙 */}
+            <div style={{
+              position: 'absolute',
+              top: 'calc(min(13.8vw + 12px, 156px) + min(4.6vw, 48px) + 16px)',
+              left: 0,
+              right: 0,
+              height: '4.6vw',
+              maxHeight: '48px',
+              pointerEvents: 'none',
+              zIndex: 30
+            }}>
+              {renderHoleLayerTuner({ showTunerPanel, tunerDisplayMode, activeNote, centsOff, tolerance, baseFreq: dBaseFreq || 440, borderRadius: '14px' })}
+            </div>            
           </div>
         )}
 
@@ -1436,9 +1942,11 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
             {/* [투명 텍스트 가이드 행] */}
             <div style={{ width: '100%', display: 'flex', flexDirection: 'row', flexWrap: 'nowrap', alignItems: 'center', justifyContent: 'flex-start', gap: '10px', padding: '8px 0', backgroundColor: 'transparent', border: 'none', boxSizing: 'border-box', marginBottom: '1vh', overflow: 'hidden', pointerEvents: 'none', ...GLOBAL_NO_SELECT_STYLE }}>
               <div style={{ display: 'flex', flexDirection: 'row', flexWrap: 'nowrap', alignItems: 'center', gap: '8px', flexShrink: 0, ...GLOBAL_NO_SELECT_STYLE }}>
-                <span style={{ fontSize: '20px', fontWeight: '600', color: '#2980e3', letterSpacing: '-0.3px', whiteSpace: 'nowrap', textShadow: '0 2px 5px rgba(0,0,0,1)', fontFamily: 'inherit', ...GLOBAL_NO_SELECT_STYLE }}>
-                  {cCurrentKey} {selectedScale}
+                {/* [투명 텍스트 가이드 행] 실시간 스케일 정보 명세 */}
+                <span style={{ fontSize: '20px', fontWeight: '600', color: '#60a5fa', letterSpacing: '-0.3px', whiteSpace: 'nowrap', textShadow: '0 2px 5px rgba(0,0,0,1)', fontFamily: 'inherit' }}>
+                  {cScaleRootKey} {selectedScale}
                 </span>
+
                 <span style={{ fontSize: '18px', color: '#475569', fontWeight: '600', letterSpacing: '0.5px', whiteSpace: 'nowrap', fontFamily: 'inherit', ...GLOBAL_NO_SELECT_STYLE }}>
                   SCALE NOTES
                 </span>
@@ -1453,7 +1961,7 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
             </div>
 
                         {/* 크로마틱 물리 자판 격자 패널 구역 */}
-            <div style={{ ...BOX_STYLE.gridContainer, gap: cHoleCount === 16 ? '6px' : '10px', marginTop: '0px', ...GLOBAL_NO_SELECT_STYLE }}>
+              <div style={{ ...BOX_STYLE.gridContainer, gap: cHoleCount === 16 ? '6px' : '10px', marginTop: '0px', position: 'relative', ...GLOBAL_NO_SELECT_STYLE }}>
               {Array.from({ length: cHoleCount }).map((_, i) => {
                 const h = cHoleCount === 16 ? CHROMATIC_16_HOLES[i] : (i + 1);
                 const targetLayout = cHoleCount === 16 
@@ -1470,32 +1978,56 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
                     
                     {/* 행 1: [Slider In Blow Zone] */}
                     <div style={{ width: '100%', height: '4.2vw', minHeight: '36px', maxHeight: '80px', flexShrink: 0, marginBottom: '12px', ...GLOBAL_NO_SELECT_STYLE }}>
-                      <NoteBox semi={sliderBlowOffsets[i]} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} isSliderZone={true} displayLabelType={displayLabelType}/>
+                      <NoteBox semi={sliderBlowOffsets[i]} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} isSliderZone={true} displayLabelType={displayLabelType} scaleRootKey={cScaleRootKey}/>
                     </div>
 
                     {/* 행 2: [Standard Blow Zone] */}
                     <div style={{ width: '100%', height: '4.2vw', minHeight: '36px', maxHeight: '80px', flexShrink: 0, marginBottom: '16px', ...GLOBAL_NO_SELECT_STYLE }}>
-                      <NoteBox semi={standardBlowOffsets[i]} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} displayLabelType={displayLabelType}/>
+                      <NoteBox semi={standardBlowOffsets[i]} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} displayLabelType={displayLabelType} scaleRootKey={cScaleRootKey} />
                     </div>
                     
-                    {/* 행 3: [중앙 가이드 홀 번호 행] */}
-                    <div style={{ ...BOX_STYLE.holeNumber, width: '100%', height: '48px', margin: '0 0 8px 0', fontSize: cHoleCount === 16 ? '17px' : '20px', color: '#94a3b8', ...GLOBAL_NO_SELECT_STYLE }}>
-                      {h}
+                    {/* 행 3: [중앙 가이드 홀 번호 행 + 통합 레이어 튜너] */}
+                    <div style={{ ...BOX_STYLE.holeNumber, width: '100%', height: '48px', margin: '0 0 8px 0', fontSize: cHoleCount === 16 ? '17px' : '20px', color: '#94a3b8', position: 'relative', overflow: 'visible', ...GLOBAL_NO_SELECT_STYLE }}>
+                      <span style={{ position: 'relative', zIndex: 25, color: (showTunerPanel && tunerDisplayMode === 'layer' && activeNote) ? '#ffffff' : '#94a3b8' }}>
+                        {h}
+                      </span>
                     </div>
+
 
                     {/* 행 4: [Standard Draw Zone] */}
                     <div style={{ width: '100%', height: '4.2vw', minHeight: '36px', maxHeight: '80px', flexShrink: 0, marginBottom: '12px', ...GLOBAL_NO_SELECT_STYLE }}>
-                      <NoteBox semi={standardDrawOffsets[i]} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} displayLabelType={displayLabelType}/>
+                      <NoteBox semi={standardDrawOffsets[i]} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} displayLabelType={displayLabelType} scaleRootKey={cScaleRootKey}/>
                     </div>
 
                     {/* 행 5: [Slider In Draw Zone] */}
                     <div style={{ width: '100%', height: '4.2vw', minHeight: '36px', maxHeight: '80px', flexShrink: 0, marginBottom: '10px', ...GLOBAL_NO_SELECT_STYLE }}>
-                      <NoteBox semi={sliderDrawOffsets[i]} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} isSliderZone={true} displayLabelType={displayLabelType}/>
+                      <NoteBox semi={sliderDrawOffsets[i]} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} isSliderZone={true} displayLabelType={displayLabelType} scaleRootKey={cScaleRootKey}/>
                     </div>
 
                   </div>
                 );
               })}
+             {/* 🎯 크로마틱 홀 번호 행(12홀/16홀 전체 폭)에 1px 오차 없이 겹치는 레이어 트랙 */}
+              <div style={{
+                position: 'absolute',
+                top: 'calc(clamp(36px, 4.3vw, 80px) * 2 + 32px)',
+                left: 0,
+                right: 0,
+                height: '48px',
+                pointerEvents: 'none',
+                zIndex: 50
+              }}>
+                {renderHoleLayerTuner({
+                  showTunerPanel,
+                  tunerDisplayMode,
+                  activeNote,
+                  centsOff,
+                  tolerance,
+                  baseFreq: (typeof cBaseFreq !== 'undefined' ? cBaseFreq : baseFreq) || 440,
+                  borderRadius: '14px'
+                })}
+              </div>  
+              
             </div>
           </div>
         )}
@@ -1542,7 +2074,7 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
 
                         {/* 🎯 24홀 가변 4개 행 입체 기판 구축 (2행 항시 상주 모드 정합) */}
             <div style={{ 
-              display: 'flex', flexDirection: 'row', flexWrap: 'nowrap', justifyContent: 'space-between', alignItems: 'center', gap: '4px', width: '100%', boxSizing: 'border-box', marginTop: '0px', overflow: 'hidden', ...GLOBAL_NO_SELECT_STYLE
+              display: 'flex', flexDirection: 'row', flexWrap: 'nowrap', justifyContent: 'space-between', alignItems: 'center', gap: '4px', width: '100%', boxSizing: 'border-box', marginTop: '0px', overflow: 'hidden', position: 'relative', ...GLOBAL_NO_SELECT_STYLE
             }}>
               {Array.from({ length: 24 }).map((_, i) => {
                 const h = i + 1;
@@ -1563,44 +2095,63 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
                     {/* 🎯 1행 : 'Major 메이저' 선택 시에만 독립적으로 잠금 해제되어 표출되는 반음 위 샵(#) 레이어 */}
                     {tSelectedTuning === 'Standard' && (
                       <div style={{ width: '100%', height: '3.6vw', minHeight: '30px', maxHeight: '65px', flexShrink: 0, marginBottom: '6px', position: 'relative', ...GLOBAL_NO_SELECT_STYLE }}>
-                        <NoteBox semi={topRowSemi} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} isSliderZone={true} isTremoloMode={true} tremoloLabelFn={(note) => getTremoloDisplayLabel(note, true)}/>
+                        <NoteBox semi={topRowSemi} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} isSliderZone={true} isTremoloMode={true} tremoloLabelFn={(note) => getTremoloDisplayLabel(note, true, tScaleRootKey)}/>
                       </div>
                     )}
 
                     {/* 🎯 2행 : [연주자님 지침 핵심 반영] 어떠한 모드('HideAll', 'Standard', 'Minor')에서도 조건문 없이 무조건 항시 보이는 기준 줄! */}
                     <div style={{ width: '100%', height: '3.6vw', minHeight: '30px', maxHeight: '65px', flexShrink: 0, marginBottom: '6px', position: 'relative', ...GLOBAL_NO_SELECT_STYLE }}>
-                      <NoteBox semi={majorBaseSemi} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} isTremoloMode={true} tremoloLabelFn={(note) => getTremoloDisplayLabel(note, false)}/>
+                      <NoteBox semi={majorBaseSemi} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} isTremoloMode={true} tremoloLabelFn={(note) => getTremoloDisplayLabel(note, false, tScaleRootKey)}/>
                     </div>
 
                     {/* 🎯 3행 : 'minor 마이너' 선택 시에만 독립적으로 잠금 해제되어 표출되는 마이너 음정 레이어 */}
                     {tSelectedTuning === 'Minor' && (
                       <div style={{ width: '100%', height: '3.6vw', minHeight: '30px', maxHeight: '65px', flexShrink: 0, marginBottom: '6px', position: 'relative', ...GLOBAL_NO_SELECT_STYLE }}>
-                        <NoteBox semi={minorBaseSemi} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} isTremoloMode={true} tremoloLabelFn={(note) => getTremoloDisplayLabel(note, false)}/>
+                        <NoteBox semi={minorBaseSemi} getNote={getNoteName} activeNote={activeNote} cents={centsOff} limit={tolerance} onStart={handleNoteStart} onStop={handleNoteStop} showOverbanding={showOverbanding} scaleNotesResult={scaleNotesResult} useScaleHighlight={useScaleHighlight} isTremoloMode={true} tremoloLabelFn={(note) => getTremoloDisplayLabel(note, false, tScaleRootKey)}/>
                       </div>
                     )}
                     
-                                        {/* 🎯 4행 : 세팅 옵션 연동형 가이드 표시 줄 (둥근 삼각형/홀번호 도킹) */}
-                    {tFooterDisplayMode !== 'HIDDEN' && (
+                                        {/* 🎯 4행 : 세팅 옵션 연동형 가이드 표시 줄 + 통합 레이어 튜너 */}
+                    {(tFooterDisplayMode !== 'HIDDEN' || (showTunerPanel && tunerDisplayMode === 'layer')) && (
                       <div style={{ 
                         width: '100%', height: '3.6vw', minHeight: '30px', maxHeight: '65px', 
                         border: '1px solid #475569', borderRadius: '8px', 
                         display: 'flex', alignItems: 'center', justifyContent: 'center', 
                         backgroundColor: '#1e293b', margin: '0', flexShrink: 0, 
-                        boxSizing: 'border-box', overflow: 'hidden', ...GLOBAL_NO_SELECT_STYLE 
+                        position: 'relative', boxSizing: 'border-box', overflow: 'visible', ...GLOBAL_NO_SELECT_STYLE 
                       }}>
-                        {tFooterDisplayMode === 'ARROW' ? (
-                          <HarmonicaTriangleArrow isOddHole={isOdd} />
-                        ) : (
-                          <span style={{ fontWeight: '700', fontSize: 'calc(9px + 0.3vw)', minFontSize: '11px', color: '#94a3b8', ...GLOBAL_NO_SELECT_STYLE }}>
-                            {h}
-                          </span>
-                        )}
+                  
+                        <div style={{ position: 'relative', zIndex: 25, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                          {tFooterDisplayMode === 'ARROW' ? (
+                            <HarmonicaTriangleArrow isOddHole={isOdd} />
+                          ) : tFooterDisplayMode === 'NUMBER' ? (
+                            <span style={{ fontWeight: '700', fontSize: 'calc(9px + 0.3vw)', minFontSize: '11px', color: (showTunerPanel && tunerDisplayMode === 'layer' && activeNote) ? '#ffffff' : '#94a3b8', ...GLOBAL_NO_SELECT_STYLE }}>
+                              {h}
+                            </span>
+                          ) : null}
+                        </div>
                       </div>
                     )}
 
                   </div>
                 );
               })}
+
+              {/* 🎯 트레몰로 4행 가이드 행(24홀 전체 폭)에 1px 오차 없이 겹치는 레이어 트랙 */}
+              <div style={{
+                position: 'absolute',
+                bottom: '0px',
+                left: 0,
+                right: 0,
+                height: '3.6vw',
+                minHeight: '30px',
+                maxHeight: '65px',
+                pointerEvents: 'none',
+                zIndex: 30
+              }}>
+                {renderHoleLayerTuner({ showTunerPanel, tunerDisplayMode, activeNote, centsOff, tolerance, baseFreq: tBaseFreq || 440, borderRadius: '8px' })}
+              </div>
+
             </div>
           </div>
         )}
@@ -1619,120 +2170,161 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
             </div>
           </div>
         )}
-
-
-                {/* ----------------------------------------------------------------------- */}
-        {/* 🎛️ [파트 2/3] 오디오 대시보드 제어 인터페이스 구역 (자판과의 공백을 음정박스 높이로 정밀 수축) */}
-        {/* ----------------------------------------------------------------------- */}
-        <div style={{ 
-          display: 'flex', flexDirection: 'column', width: '100%', 
-          maxWidth: (!isChrom && !isTremolo) ? '1000px' : (isTremolo ? '100%' : '1200px'),
-          margin: '0 auto', 
-          gap: '12px',            // 🎯 [연주자님 지침 반영]: 내부 요소 간격을 콤팩트하게 압축
-          boxSizing: 'border-box', 
-          marginTop: '2.5vh',     // 🎯 [연주자님 지침 반영]: 자판 격자와의 거리를 자판 1칸 높이 수준으로 완벽 조율
-          flexShrink: 0, 
-          paddingBottom: '50px'
-        }}>
-          
-          {/* 🎼 [1층 축: 배킹트랙 MR 및 속도/피치 통합 3등분 라인] */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', width: '100%', gap: '14px', alignItems: 'center', boxSizing: 'border-box' }}>
-                        {/* 1-1. MR 파일 업로드 및 실시간 플레이어 메인 제어 통로 (원하는 글자로 완벽 개조) */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', backgroundColor: '#111827', padding: '8px 14px', borderRadius: '12px', border: '1px solid #1e293b', height: '48px', boxSizing: 'border-box' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flexShrink: 0 }}>
-                
-                {/* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */}
-                {/* 🎯 [완치 완결 패치]: 투박한 "파일 선택"을 숨기고 원하는 텍스트 디자인 버튼으로 빌드 */}
-                {/* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */}
-                <label style={{ 
-                  backgroundColor: '#1f2937', 
-                  color: '#2980e3', 
-                  fontSize: '14px', 
-                  fontWeight: '700',
-                  padding: '6px 12px', 
-                  borderRadius: '8px', 
-                  border: '1px solid #374151', 
-                  cursor: 'pointer', 
-                  display: 'inline-block', 
-                  userSelect: 'none',
-                  fontFamily: 'inherit',
-                  transition: 'all 0.15s'
-                }}>
-                  {/* 💡 [팁]: 여기 적힌 "MR 등록" 글자를 연주자님이 원하시는 한글 명칭으로 마음대로 바꾸시면 됩니다! */}
-                  File Select
-                  
-                  <input 
-                    type="file" 
-                    accept="audio/*" 
-                    onChange={(e) => {
-                      const file = e.target.files;
-                      if (file && file[0]) { handleBackingTrackLoaded(URL.createObjectURL(file[0]), file[0].name); }
-                    }} 
-                    style={{ display: 'none' }} // 👈 시스템이 강제로 띄우던 "파일 선택" 글자를 원천 숨김 처리합니다.
-                  />
-                </label>
-                {/* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */}
-                
+        {/* 🎙️ [공통 오버레이 1] RECORD 투명 레이어 (3대 모드 공통 적용, 평소 숨김) */}
+        {showRecordPanel && (
+          <div style={{
+            position: 'absolute',
+            top: '75px',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            width: '92%',
+            maxWidth: (!isChrom && !isTremolo) ? '960px' : '1100px',
+            zIndex: 500,
+            backgroundColor: 'rgba(15, 23, 42, 0.85)',
+            backdropFilter: 'blur(8px)',
+            border: '1px solid rgba(71, 85, 105, 0.85)',
+            borderRadius: '16px',
+            padding: '16px 20px',
+            boxShadow: '0 15px 35px rgba(0, 0, 0, 0.7)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '12px',
+            boxSizing: 'border-box'
+          }}>
+            
+            {/* 🎼 [1층 축: 배킹트랙 MR 및 속도/피치 통합 3등분 라인] */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', width: '100%', gap: '14px', alignItems: 'center', boxSizing: 'border-box' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', backgroundColor: 'rgba(17, 24, 39, 0.9)', padding: '8px 14px', borderRadius: '12px', border: '1px solid #1e293b', height: '48px', boxSizing: 'border-box' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flexShrink: 0 }}>
+                  <label style={{ backgroundColor: '#1f2937', color: '#2980e3', fontSize: '14px', fontWeight: '700', padding: '6px 12px', borderRadius: '8px', border: '1px solid #374151', cursor: 'pointer', display: 'inline-block', userSelect: 'none', fontFamily: 'inherit', whiteSpace: 'nowrap' }}>
+                    File Select
+                    <input 
+                      type="file" 
+                      accept="audio/*" 
+                      onChange={(e) => {
+                        const file = e.target.files;
+                        if (file && file[0]) { handleBackingTrackLoaded(URL.createObjectURL(file[0]), file[0].name); }
+                      }} 
+                      style={{ display: 'none' }}
+                    />
+                  </label>
+                </div>
+                <button onClick={toggleTrack} style={{ ...DASHBOARD_STYLE.playBtn, height: '32px', width: '32px', padding: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, backgroundColor: isPlaying ? '#ef4444' : '#10b981' }}>
+                  {isPlaying ? <Pause size={14} /> : <Play size={14} />}
+                </button>
+                <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                  <span style={DASHBOARD_STYLE.label}>MR VOL ({Math.round(mrVolume * 100)}%)</span>
+                  <input type="range" min="0" max="1" step="0.01" value={mrVolume} onChange={(e) => setMrVolume(parseFloat(e.target.value))} style={{ width: '100%', height: '4px' }} />
+                </div>
               </div>
-              <button onClick={toggleTrack} style={{ ...DASHBOARD_STYLE.playBtn, height: '32px', width: '32px', padding: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, backgroundColor: isPlaying ? '#ef4444' : '#10b981' }}>
-                {isPlaying ? <Pause size={14} /> : <Play size={14} />}
-              </button>
-              <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                <span style={DASHBOARD_STYLE.label}>MR VOL ({Math.round(mrVolume * 100)}%)</span>
-                <input type="range" min="0" max="1" step="0.01" value={mrVolume} onChange={(e) => setMrVolume(parseFloat(e.target.value))} style={{ width: '100%', height: '4px' }} />
+
+              {/* 🎯 SPEED: 글자/숫자 더블클릭 시 1.00x 초기화 (0.30x ~ 3.00x) */}
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', backgroundColor: 'rgba(17, 24, 39, 0.9)', padding: '6px 14px', borderRadius: '12px', border: '1px solid #1e293b', height: '48px', boxSizing: 'border-box', userSelect: 'none' }}>
+                <span 
+                  onDoubleClick={() => setPlaybackRate(1.0)}
+                  title="더블클릭 시 1.00x로 초기화"
+                  style={{ fontSize: '14px', fontWeight: '700', color: '#94a3b8', whiteSpace: 'nowrap', cursor: 'pointer', padding: '4px 0' }}
+                >
+                  SPEED
+                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <button 
+                    onClick={() => setPlaybackRate(prev => Math.max(0.3, parseFloat((prev - 0.05).toFixed(2))))} 
+                    onDoubleClick={(e) => e.stopPropagation()}
+                    style={{ width: '30px', height: '30px', backgroundColor: '#374151', color: '#ffffff', border: 'none', borderRadius: '6px', fontSize: '16px', fontWeight: '700', cursor: 'pointer' }}
+                  >-</button>
+                  <span 
+                    onDoubleClick={() => setPlaybackRate(1.0)}
+                    title="더블클릭 시 1.00x로 초기화"
+                    style={{ fontSize: '14px', fontWeight: '700', color: '#2980e3', minWidth: '50px', textAlign: 'center', cursor: 'pointer' }}
+                  >
+                    {playbackRate.toFixed(2)}x
+                  </span>
+                  <button 
+                    onClick={() => setPlaybackRate(prev => Math.min(3.0, parseFloat((prev + 0.05).toFixed(2))))} 
+                    onDoubleClick={(e) => e.stopPropagation()}
+                    style={{ width: '30px', height: '30px', backgroundColor: '#374151', color: '#ffffff', border: 'none', borderRadius: '6px', fontSize: '16px', fontWeight: '700', cursor: 'pointer' }}
+                  >+</button>
+                </div>
+              </div>
+
+              {/* 🎯 PITCH: 글자/숫자 더블클릭 시 0 초기화 (-6 ~ +6) */}
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', backgroundColor: 'rgba(17, 24, 39, 0.9)', padding: '6px 14px', borderRadius: '12px', border: '1px solid #1e293b', height: '48px', boxSizing: 'border-box', userSelect: 'none' }}>
+                <span 
+                  onDoubleClick={() => setPitchKeyOffset(0)}
+                  title="더블클릭 시 0으로 초기화"
+                  style={{ fontSize: '14px', fontWeight: '700', color: '#94a3b8', whiteSpace: 'nowrap', cursor: 'pointer', padding: '4px 0' }}
+                >
+                  PITCH
+                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <button 
+                    onClick={() => setPitchKeyOffset(prev => Math.max(-6, prev - 1))} 
+                    onDoubleClick={(e) => e.stopPropagation()}
+                    style={{ width: '30px', height: '30px', backgroundColor: '#374151', color: '#ffffff', border: 'none', borderRadius: '6px', fontSize: '16px', fontWeight: '700', cursor: 'pointer' }}
+                  >-</button>
+                  <span 
+                    onDoubleClick={() => setPitchKeyOffset(0)}
+                    title="더블클릭 시 0으로 초기화"
+                    style={{ fontSize: '14px', fontWeight: '700', color: pitchKeyOffset === 0 ? '#10b981' : (pitchKeyOffset > 0 ? '#fbbf24' : '#fb7171'), minWidth: '36px', textAlign: 'center', cursor: 'pointer' }}
+                  >
+                    {pitchKeyOffset > 0 ? `+${pitchKeyOffset}` : pitchKeyOffset}
+                  </span>
+                  <button 
+                    onClick={() => setPitchKeyOffset(prev => Math.min(6, prev + 1))} 
+                    onDoubleClick={(e) => e.stopPropagation()}
+                    style={{ width: '30px', height: '30px', backgroundColor: '#374151', color: '#ffffff', border: 'none', borderRadius: '6px', fontSize: '16px', fontWeight: '700', cursor: 'pointer' }}
+                  >+</button>
+                </div>
               </div>
             </div>
 
 
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', backgroundColor: '#111827', padding: '6px 14px', borderRadius: '12px', border: '1px solid #1e293b', height: '48px', boxSizing: 'border-box' }}>
-              <span style={{ fontSize: '14px', fontWeight: '700', color: '#94a3b8', whiteSpace: 'nowrap' }}>SPEED</span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <button onClick={() => setPlaybackRate(prev => Math.max(0.4, parseFloat((prev - 0.05).toFixed(2))))} style={{ width: '30px', height: '30px', backgroundColor: '#374151', color: '#ffffff', border: 'none', borderRadius: '6px', fontSize: '16px', fontWeight: '700', cursor: 'pointer' }}>-</button>
-                <span style={{ fontSize: '14px', fontWeight: '700', color: '#2980e3', minWidth: '48px', textAlign: 'center' }}>{playbackRate.toFixed(2)}x</span>
-                <button onClick={() => setPlaybackRate(prev => Math.min(1.0, parseFloat((prev + 0.05).toFixed(2))))} style={{ width: '30px', height: '30px', backgroundColor: '#374151', color: '#ffffff', border: 'none', borderRadius: '6px', fontSize: '16px', fontWeight: '700', cursor: 'pointer' }}>+</button>
+            {/* 🔴 [2층 축: 레코딩 및 오디오 노드 볼륨 믹싱 밸런서 지점] */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', width: '100%', gap: '14px', alignItems: 'center', boxSizing: 'border-box' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', height: '48px', boxSizing: 'border-box' }}>
+                <button onClick={toggleRecording} style={{ flex: 1, height: '100%', borderRadius: '10px', backgroundColor: isRecording ? '#ef4444' : '#1e293b', color: 'white', fontWeight: '700', fontSize: '14px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px', border: '1px solid #374151', fontFamily: 'inherit' }}>
+                  <div style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: isRecording ? '#ffffff' : '#ef4444' }} />
+                  {isRecording ? 'STOP' : 'RECORD'}
+                </button>
+                <button onClick={toggleRecordedPlayback} disabled={!recordedUrl} style={{ flex: 1.2, height: '100%', borderRadius: '10px', backgroundColor: isRecordedPlaying ? '#10b981' : '#111827', color: 'white', fontWeight: '700', fontSize: '14px', cursor: recordedUrl ? 'pointer' : 'not-allowed', opacity: recordedUrl ? 1 : 0.4, border: '1px solid #1e293b', fontFamily: 'inherit' }}>
+                  {isRecordedPlaying ? 'STOP' : 'PLAY'}
+                </button>
+                <button onClick={() => { if (!recordedUrl) return; const a = document.createElement('a'); a.href = recordedUrl; a.download = `harmonica_mix_${new Date().toISOString().slice(0,10)}.wav`; a.click(); }} disabled={!recordedUrl} style={{ flex: 1, height: '100%', borderRadius: '10px', backgroundColor: '#4b5563', color: 'white', fontWeight: '700', fontSize: '14px', cursor: recordedUrl ? 'pointer' : 'not-allowed', opacity: recordedUrl ? 1 : 0.3, border: '1px solid #4b5563', fontFamily: 'inherit' }}>
+                  SAVE
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', backgroundColor: 'rgba(17, 24, 39, 0.9)', padding: '8px 14px', borderRadius: '12px', border: '1px solid #1e293b', height: '48px', boxSizing: 'border-box' }}>
+                <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 }}>
+                  <span style={{ ...DASHBOARD_STYLE.label, fontSize: '14px', color: '#94a3b8' }}>MIC VOL ({Math.round(micVolume * 100)}%)</span>
+                  <input type="range" min="0" max="1" step="0.01" value={micVolume} onChange={(e) => { const newVol = parseFloat(e.target.value); setMicVolume(newVol); if (isRecording && micGain.current) { micGain.current.gain.setValueAtTime(newVol, Tone.getContext().currentTime); } }} style={{ width: '100%', height: '4px' }} />
+                </div>
+              </div>
+
+              {/* 🎯 MIDI VOL + 실시간 모니터 ON/OFF 버튼 */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', backgroundColor: 'rgba(17, 24, 39, 0.9)', padding: '8px 12px', borderRadius: '12px', border: '1px solid #1e293b', height: '48px', boxSizing: 'border-box' }}>
+                <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 }}>
+                  <span style={{ ...DASHBOARD_STYLE.label, fontSize: '13px', color: '#94a3b8' }}>MIDI VOL ({Math.round(synthVolume * 100)}%)</span>
+                  <input type="range" min="0" max="1" step="0.01" value={synthVolume} onChange={(e) => setSynthVolume(parseFloat(e.target.value))} style={{ width: '100%', height: '4px' }} />
+                </div>
+                <button
+                  onClick={() => setIsMonitoring(prev => !prev)}
+                  title="실시간 리버브 모니터링 ON/OFF"
+                  style={{
+                    height: '32px', padding: '0 10px', borderRadius: '8px', border: 'none', flexShrink: 0,
+                    backgroundColor: isMonitoring ? '#10b981' : '#334155',
+                    color: isMonitoring ? '#050a14' : '#94a3b8',
+                    fontSize: '11px', fontWeight: '800', cursor: 'pointer', transition: 'all 0.15s'
+                  }}
+                >
+                  {isMonitoring ? 'MON ON' : 'MON OFF'}
+                </button>
               </div>
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', backgroundColor: '#111827', padding: '6px 14px', borderRadius: '12px', border: '1px solid #1e293b', height: '48px', boxSizing: 'border-box' }}>
-              <span style={{ fontSize: '14px', fontWeight: '700', color: '#94a3b8', whiteSpace: 'nowrap' }}>PITCH</span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <button onClick={() => setPitchKeyOffset(prev => Math.max(-6, prev - 1))} style={{ width: '30px', height: '30px', backgroundColor: '#374151', color: '#ffffff', border: 'none', borderRadius: '6px', fontSize: '16px', fontWeight: '700', cursor: 'pointer' }}>-</button>
-                <span style={{ fontSize: '14px', fontWeight: '700', color: pitchKeyOffset === 0 ? '#10b981' : (pitchKeyOffset > 0 ? '#fbbf24' : '#fb7171'), minWidth: '36px', textAlign: 'center' }}>{pitchKeyOffset > 0 ? `+${pitchKeyOffset}` : pitchKeyOffset}</span>
-                <button onClick={() => setPitchKeyOffset(prev => Math.min(6, prev + 1))} style={{ width: '30px', height: '30px', backgroundColor: '#374151', color: '#ffffff', border: 'none', borderRadius: '6px', fontSize: '16px', fontWeight: '700', cursor: 'pointer' }}>+</button>
-              </div>
-            </div>
           </div>
-
-                  {/* 🔴 [2층 축: 레코딩 및 오디오 노드 볼륨 믹싱 밸런서 지점] */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', width: '100%', gap: '14px', alignItems: 'center', boxSizing: 'border-box' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', height: '48px', boxSizing: 'border-box' }}>
-              <button onClick={toggleRecording} style={{ flex: 1, height: '100%', borderRadius: '10px', backgroundColor: isRecording ? '#ef4444' : '#1e293b', color: 'white', fontWeight: '700', fontSize: '14px', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px', border: '1px solid #374151', fontFamily: 'inherit' }}>
-                <div style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: isRecording ? '#ffffff' : '#ef4444' }} />
-                {isRecording ? 'STOP' : 'RECORD'}
-              </button>
-              <button onClick={toggleRecordedPlayback} disabled={!recordedUrl} style={{ flex: 1.2, height: '100%', borderRadius: '10px', backgroundColor: isRecordedPlaying ? '#10b981' : '#111827', color: 'white', fontWeight: '700', fontSize: '14px', cursor: recordedUrl ? 'pointer' : 'not-allowed', opacity: recordedUrl ? 1 : 0.4, border: '1px solid #1e293b', fontFamily: 'inherit' }}>
-                {isRecordedPlaying ? 'STOP' : 'PLAY'}
-              </button>
-              <button onClick={() => { if (!recordedUrl) return; const a = document.createElement('a'); a.href = recordedUrl; a.download = `harmonica_mix_${new Date().toISOString().slice(0,10)}.wav`; a.click(); }} disabled={!recordedUrl} style={{ flex: 1, height: '100%', borderRadius: '10px', backgroundColor: '#4b5563', color: 'white', fontWeight: '700', fontSize: '14px', cursor: recordedUrl ? 'pointer' : 'not-allowed', opacity: recordedUrl ? 1 : 0.3, border: '1px solid #4b5563', fontFamily: 'inherit' }}>
-                SAVE
-              </button>
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', backgroundColor: '#111827', padding: '8px 14px', borderRadius: '12px', border: '1px solid #1e293b', height: '48px', boxSizing: 'border-box' }}>
-              <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 }}>
-                <span style={{ ...DASHBOARD_STYLE.label, fontSize: '14px', color: '#94a3b8' }}>MIC VOL ({Math.round(micVolume * 100)}%)</span>
-                <input type="range" min="0" max="1" step="0.01" value={micVolume} onChange={(e) => { const newVol = parseFloat(e.target.value); setMicVolume(newVol); if (isRecording && micGain.current) { micGain.current.gain.setValueAtTime(newVol, Tone.getContext().currentTime); } }} style={{ width: '100%', height: '4px' }} />
-              </div>
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', backgroundColor: '#111827', padding: '8px 14px', borderRadius: '12px', border: '1px solid #1e293b', height: '48px', boxSizing: 'border-box' }}>
-              <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 }}>
-                <span style={{ ...DASHBOARD_STYLE.label, fontSize: '14px', color: '#94a3b8' }}>MIDI VOL ({Math.round(synthVolume * 100)}%)</span>
-                <input type="range" min="0" max="1" step="0.01" value={synthVolume} onChange={(e) => setSynthVolume(parseFloat(e.target.value))} style={{ width: '100%', height: '4px' }} />
-              </div>
-            </div>
-          </div>
-        </div> {/* 🎛️ 오디오 대시보드 마감 */}
+        )}
 
         {/* ⚙️ 통합 환경설정 모달창 구역 */}
         {showSettings && (
@@ -1810,17 +2402,16 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
                 <select 
                   value={isTremolo ? tDisplayLabelType : (isChrom ? cDisplayLabelType : dDisplayLabelType)} 
                   onChange={(e) => {
-                    const nextMode = e.target.value;
-                    if (isTremolo) {
-                      setTDisplayLabelType(nextMode);
-                    } else if (isChrom) {
-                      setCCurrentKey('C'); // 도수 연산 C키 오프셋 안전 기준선 정합
-                      setCDisplayLabelType(nextMode);
-                    } else {
-                      setDCurrentKey('C'); // 도수 연산 C키 오프셋 안전 기준선 정합
-                      setDDisplayLabelType(nextMode);
-                    }
-                  }} 
+                  const nextMode = e.target.value;
+                  if (isTremolo) {
+                    setTDisplayLabelType(nextMode);
+                  } else if (isChrom) {
+                    setCDisplayLabelType(nextMode);
+                  } else {
+                    setDDisplayLabelType(nextMode);
+                  }
+                }}
+
                   style={{ width: '100%', background: '#1e293b', color: displayLabelType === 'DEG' ? '#10b981' : '#ffffff', border: '1px solid #374151', borderRadius: '12px', padding: '12px', fontSize: '16px', fontWeight: '700', outline: 'none', fontFamily: 'inherit' }}
                 >
                   {isTremolo ? (
@@ -1884,12 +2475,25 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
                 </div>
               </div>
 
-              <div style={{ marginBottom: '22px' }}>
-                <span style={{ fontSize: '16px', color: '#94a3b8', fontWeight: 'bold', display: 'block', marginBottom: '8px' }}>Tuner Sensitivity Reduction 감도 제어</span>
-                <div style={{ display: 'flex', gap: '6px' }}>
-                  {['0', '10', '20', '30', '40'].map(val => <button key={val} onClick={() => setSensitivityReduction(parseInt(val))} style={{ flex: 1, padding: '12px 0', borderRadius: '10px', border: 'none', backgroundColor: sensitivityReduction === parseInt(val) ? '#2563eb' : '#374151', color: 'white', fontWeight: '900', cursor: 'pointer' }}>{val === '0' ? '기본' : `-${val}%`}</button>)}
-                </div>
-              </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    <span style={{ color: '#cbd5e1', fontSize: '13px', fontWeight: '600' }}>Tuner Sensitivity Reduction 감도 제어</span>
+                    <div style={{ display: 'flex', gap: '4px' }}>
+                      {['0', '10', '20', '30', '40'].map(val => (
+                        <button
+                          key={val}
+                          onClick={() => setSensitivityReduction(parseInt(val, 10))}
+                          style={{
+                            flex: 1, padding: '6px 0', borderRadius: '6px', border: 'none',
+                            backgroundColor: sensitivityReduction === parseInt(val, 10) ? '#2563eb' : '#334155',
+                            color: '#ffffff', fontSize: '12px', fontWeight: '700', cursor: 'pointer'
+                          }}
+                        >
+                          {val === '0' ? '기본' : `-${val}%`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
 
               {/*리버브 토글 */}
 
@@ -1962,26 +2566,22 @@ const [tFooterDisplayMode, setTFooterDisplayMode] = useState('ARROW'); // 'ARROW
                     transition: 'opacity 0.15s'
                   }} 
                 />
-
               </div>
-
               <button onClick={() => setShowSettings(false)} style={{ ...MODAL_STYLE.saveBtn }}>SAVE & CLOSE</button>
             </div>
           </div>
         )}
 
-        {/* 🎯 녹음 시작 전 카운트다운 팝업 */}
+                {/* 🎯 녹음 시작 전 카운트다운 팝업 */}
         {countdown !== null && (
           <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: 'rgba(5, 10, 20, 0.88)', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', zIndex: 9999 }}>
             <div style={{ fontSize: 'calc(80px + 12vw)', fontWeight: '950', color: countdown === 3 ? '#ef4444' : (countdown === 2 ? '#eab308' : '#10b981') }}>{countdown}</div>
-          </div>
-        )}
-
-      </div> {/* 👈 BOX_STYLE.contentWrapper 마감 */}
-    </div>   /* 👈 BOX_STYLE.container 마감 */
+            </div>
+           )}
+      </div>
+    </div>
   );
 }
-
 // =========================================================================
 // 🎯 [15단계] 5도권 서클 트레이닝 룸 (NewFeaturePage) 핵심 알고리즘 제어 구역
 // =========================================================================
